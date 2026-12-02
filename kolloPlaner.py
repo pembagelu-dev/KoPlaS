@@ -1,8 +1,9 @@
-Version = "0.2 (Build 17)"
+Version = "0.2 (Build 19)"
 
 import sys
 import pandas as pd
-from collections import defaultdict
+from collections import Counter, defaultdict
+from itertools import combinations
 from typing import List, Dict, Tuple, Optional, Set
 from dataclasses import dataclass, replace
 import time
@@ -17,13 +18,22 @@ MIP_ROOM_SOLVER_WORKER = 0
 MIP_ROOM_SOFTENING = 10000
 
 CP_WORKERS = 0
+REFINEMENT_BUDGET_SHARE = 0.10
 
 SECOND_SLOT_WEIGHT = 1000
 
 DAY_WEIGHT_BALANCE = 50
 
-# NEU: Limit weicher Permutationspaar-Terme (pro (P,B)-Gruppe nur die k nächsten Paare)
 LIMIT_PERM_PAIRS = 5
+PERM_ADJACENCY_WEIGHT = 3
+
+def subject_core(course):
+    return "".join(char for char in (course or "") if char.isalpha()).casefold()
+
+
+def exam_staff(examiner, assessor):
+    return {name.strip() for name in (examiner, assessor) if name and name.strip()}
+
 
 @dataclass(frozen=True)
 class Exam:
@@ -345,8 +355,42 @@ class ColloquiumScheduler:
                 self.model.Add(sum(self.x[(e.idx, gslot)] for e in self.exams) <= R)
         else:
             vprint("Nicht genügend Räume definiert. Kapazitätsgrenze pro Slot kann nicht gesetzt werden.")
+
+        if R > 0 and self.exams and self.day_to_gslots:
+            self._require_subject_rooms = self.model.NewBoolVar("fachreine_raumplanung")
+            self._add_subject_room_day_constraints(R)
         
         vprint("[Constraints] Grundregeln sind gesetzt.")
+
+    def _add_subject_room_day_constraints(self, room_count):
+        by_subject = defaultdict(list)
+        by_person = defaultdict(lambda: defaultdict(list))
+        for exam in self.exams:
+            subject = subject_core(exam.fach)
+            by_subject[subject].append(exam)
+            for person in exam_staff(exam.pruefer, exam.beisitzer):
+                by_person[person][subject].append(exam)
+
+        def limit_subjects(groups, limit, slots):
+            if len(groups) <= limit:
+                return
+            present = []
+            for exams in groups.values():
+                used = self.model.NewBoolVar("fach_am_tag")
+                self.model.AddMaxEquality(used, [self.x[e.idx, g] for e in exams for g in slots])
+                present.append(used)
+            self.model.Add(sum(present) <= limit).OnlyEnforceIf(self._require_subject_rooms)
+
+        for slots in self.day_to_gslots.values():
+            limit_subjects(by_subject, room_count, slots)
+            for groups in by_person.values():
+                limit_subjects(groups, 1, slots)
+
+    def _time_model(self, *, subject_rooms=True):
+        model = self.model.Clone()
+        if getattr(self, "_require_subject_rooms", None) is not None:
+            model.Add(self._require_subject_rooms == int(subject_rooms))
+        return model
 
     def add_hard_constraints(self):
         vprint("[Constraints] Harte Regeln werden angewendet ")
@@ -628,7 +672,6 @@ class ColloquiumScheduler:
                             self.soft_terms.append(bias_term)
 
         # 3) Weich: Permutationspaare dichter zusammen – PAARZAHL LIMITIEREN
-        w_perm_adjacent = 3
         pair_map: Dict[Tuple[str, str], List[Exam]] = defaultdict(list)
         for e in self.exams:
             pair_map[(e.pruefer, e.beisitzer)].append(e)
@@ -671,7 +714,7 @@ class ColloquiumScheduler:
                 slack = self.model.NewIntVar(0, num_slots_all, f"perm_slack_e{e1.idx}_e{e2.idx}")
                 self.model.Add(slack >= ad - 1)
                 self.model.Add(slack >= 0)
-                for _ in range(w_perm_adjacent):
+                for _ in range(PERM_ADJACENCY_WEIGHT):
                     self.soft_terms.append(slack)
 
         # 4) Gleichmäßigere Verteilung über erlaubte Tage (weich)
@@ -875,7 +918,7 @@ class ColloquiumScheduler:
             probe = cp_model.CpSolver()
             probe.parameters.max_time_in_seconds = min(2.0, remaining)
             probe.parameters.num_search_workers = 1
-            result = probe.Solve(trial.model)
+            result = probe.Solve(trial._time_model())
             if result in (cp_model.FEASIBLE, cp_model.OPTIMAL):
                 results.append(f"Erfolgreich geprüft: {label}. Ein Zeitplan ist damit möglich.")
             elif result == cp_model.INFEASIBLE:
@@ -886,10 +929,8 @@ class ColloquiumScheduler:
             results.append("Weitere Varianten wurden wegen des Diagnosezeitbudgets nicht untersucht.")
         return results
 
-    def _solution_wishes(self, solver):
+    def _solution_wishes(self, assigned):
         """Konkrete Abweichungen von messbaren Wünschen, aus der gültigen Lösung."""
-        assigned = {e.idx: next(self.all_slots[g] for g in range(len(self.all_slots))
-                               if solver.BooleanValue(self.x[(e.idx, g)])) for e in self.exams}
         wishes = []
         desired = self.config.soft_desired_gap_days_same_student
         if desired is not None:
@@ -935,6 +976,7 @@ class ColloquiumScheduler:
 
     def solve(self, time_limit_sec: Optional[int] = 60):
         vprint("Solver gestartet")
+        self._refinement_time_budget = REFINEMENT_BUDGET_SHARE * (time_limit_sec or 60)
         if self.soft_terms:
             self.model.Minimize(sum(self.soft_terms))
 
@@ -1095,7 +1137,20 @@ class ColloquiumScheduler:
         solver.parameters.log_search_progress = False
         solver.parameters.log_to_stdout = False
 
-        status = solver.Solve(self.model, cb)
+        started = time.monotonic()
+        status = solver.Solve(self._time_model(), cb)
+        partial_rooms = False
+        remaining = time_limit_sec - (time.monotonic() - started) if time_limit_sec else None
+        if (status == cp_model.INFEASIBLE and getattr(self, "_require_subject_rooms", None) is not None
+                and (remaining is None or remaining > 0)):
+            # Keep the established time rules. Room assignment will park conflicts.
+            fallback_model = self._time_model(subject_rooms=False)
+            if remaining is not None:
+                solver.parameters.max_time_in_seconds = remaining
+            vprint("Kein Zeitplan mit fachreinen Räumen möglich. Zeitplan für eine Teilzuteilung wird gesucht.")
+            status = solver.Solve(fallback_model, cb)
+            partial_rooms = status in (cp_model.FEASIBLE, cp_model.OPTIMAL)
+        self._partial_room_time_plan = partial_rooms
 
         report = self.feedback
         report.update(status=status_to_str(status), findings=[], suggestions=[], wishes=[], room_notes=[])
@@ -1103,7 +1158,12 @@ class ColloquiumScheduler:
             report["summary"] = ("Gültiger Zeitplan gefunden; alle im Zeitmodell erzwungenen harten Regeln eingehalten. "
                                  + ("Gewichtete Ziele optimal für dieses Modell." if status == cp_model.OPTIMAL
                                     else "Die bestmögliche Qualität ist noch nicht nachgewiesen."))
-            report["wishes"] = self._solution_wishes(solver)
+            assigned = {e.idx: next(self.all_slots[g] for g in range(len(self.all_slots))
+                                   if solver.BooleanValue(self.x[e.idx, g])) for e in self.exams}
+            report["wishes"] = self._solution_wishes(assigned)
+            if partial_rooms:
+                report["room_notes"].append("Die Fach- und Raumregeln lassen keine vollständige Zeitplanung zu. "
+                                            "Prüfungen ohne regelkonformen Raum kommen auf den Parkplatz.")
             if self.config.hard_grouping_enabled and self.config.grouping_block_size in (2, 3, 4, 5):
                 size = self.config.grouping_block_size
                 for key, exams in group_exams_for_blocking(self.exams).items():
@@ -1140,7 +1200,16 @@ class ColloquiumScheduler:
                                  day_exams: List[Tuple[Exam, int]],
                                  w: int,
                                  d: int,
-                                 rooms_cost_weight: int = 1) -> Dict[int, Optional[str]]:
+                                 rooms_cost_weight: int = 1,
+                                 *,
+                                 refine: bool = False,
+                                 deadline: Optional[float] = None) -> Dict[int, Optional[str]]:
+        time_limit = MIP_ROOM_SOLVER_LIMIT * REFINEMENT_BUDGET_SHARE if refine else MIP_ROOM_SOLVER_LIMIT
+        if deadline is not None:
+            time_limit = min(time_limit, deadline - time.monotonic())
+        if time_limit <= 0:
+            return {exam.idx: None for exam, _ in day_exams}
+        solve_deadline = time.monotonic() + time_limit
         # --- Diagnose: Eingang ---
         vprint(f"[MIP] Start Raumvergabe für {DAYS[d]} (Woche {w}) | Prüfungen an Tag: {len(day_exams)} | Räume: {len(self.params.rooms)}")
         # Zeige parallele Prüfungen pro Slot
@@ -1151,7 +1220,7 @@ class ColloquiumScheduler:
         rooms = self.params.rooms
         R = len(rooms)
 
-        # Clusterbildung: Prüfer-Konstanz, Permutation, Kopplung, Rollenübergreifend
+        # Raumkonstanz über Prüfer- und Beisitzereinsätze hinweg.
         parent = {}
         def find(a):
             parent.setdefault(a, a)
@@ -1163,51 +1232,13 @@ class ColloquiumScheduler:
             if ra != rb:
                 parent[rb] = ra
 
-        exams_by_teacher = defaultdict(list)
-        for e, s_local in day_exams:
-            exams_by_teacher[e.pruefer].append((e, s_local))
-        for p, lst in exams_by_teacher.items():
-            base = lst[0][0].idx
-            for (e, _) in lst[1:]:
-                union(base, e.idx)
-
-        pair_present = defaultdict(set)
-        for e, _ in day_exams:
-            pair_present[frozenset({e.pruefer, e.beisitzer})].add((e.pruefer, e.beisitzer))
-        for pbset, ordered in pair_present.items():
-            if len(ordered) >= 2 and any((b, a) in ordered for (a, b) in ordered):
-                p1, p2 = list(pbset)
-                left = exams_by_teacher.get(p1, [])
-                right = exams_by_teacher.get(p2, [])
-                if left and right:
-                    base = left[0][0].idx
-                    for (e, _) in left[1:]:
-                        union(base, e.idx)
-                    for (e, _) in right:
-                        union(base, e.idx)
-
-        by_key = defaultdict(list)
-        for e, s_local in day_exams:
-            by_key[(e.thema, e.fach, e.pruefer)].append((e, s_local))
-        for lst in by_key.values():
-            lst.sort(key=lambda t: t[1])
-            base = lst[0][0].idx
-            for (e, _) in lst[1:]:
-                union(base, e.idx)
-
-        #Rollenübergreifende Clusterbildung: (A,B) und (B,C) werden wegen B zu einme Cluster
-        #person_exams = defaultdict(list)
-        #for e, s_local in day_exams:
-        #    person_exams[e.pruefer].append((e, s_local))
-        #    if not self.config.ignore_empty_beisitzer or (e.beisitzer and e.beisitzer.strip() != ""):
-        #        person_exams[e.beisitzer].append((e, s_local))
-
-        #for person, plist in person_exams.items():
-        #    if len(plist) <= 1:
-        #        continue
-        #    base = plist[0][0].idx
-        #    for (e, _) in plist[1:]:
-        #        union(base, e.idx)
+        exams_by_person = defaultdict(list)
+        for exam, _ in day_exams:
+            for person in exam_staff(exam.pruefer, exam.beisitzer):
+                exams_by_person[person].append(exam.idx)
+        for ids in exams_by_person.values():
+            for exam_id in ids[1:]:
+                union(ids[0], exam_id)
 
         cluster_members = defaultdict(list)
         for e, _ in day_exams:
@@ -1221,6 +1252,13 @@ class ColloquiumScheduler:
         for cid, members in enumerate(clusters):
             for eidx in members:
                 exam_to_cluster[eidx] = cid
+        cluster_subjects = [defaultdict(list) for _ in clusters]
+        for exam, slot in day_exams:
+            cluster_subjects[exam_to_cluster[exam.idx]][subject_core(exam.fach)].append((exam.idx, slot))
+        clusters_by_subject = defaultdict(list)
+        for cluster, subjects in enumerate(cluster_subjects):
+            if len(subjects) == 1:
+                clusters_by_subject[next(iter(subjects))].append(cluster)
         slot_clusters: Dict[int, Set[int]] = defaultdict(set)
         for (e, s_local) in day_exams:
             slot_clusters[s_local].add(exam_to_cluster[e.idx])
@@ -1238,7 +1276,11 @@ class ColloquiumScheduler:
             pass
 
         # Bisherige 'impossible'-Heuristik: Cluster-Anzahl pro Slot > R
-        impossible = any(len(slot_clusters[s]) > R for s in local_slots)
+        impossible = (
+            len(clusters_by_subject) > R
+            or any(len(subjects) > 1 for subjects in cluster_subjects)
+            or any(len(slot_clusters[s]) != _par_by_slot[s] or len(slot_clusters[s]) > R for s in local_slots)
+        )
         if impossible:
             # --- Diagnose: genaue Slots mit Überlast ausgeben
             try:
@@ -1267,6 +1309,14 @@ class ColloquiumScheduler:
         for c in range(K):
             model.Add(sum(a[c][r] for r in range(R)) == 1)
 
+        for r in range(R):
+            subjects = []
+            for members in clusters_by_subject.values():
+                used = model.NewBoolVar("fachkern_im_raum")
+                model.AddMaxEquality(used, [a[c][r] for c in members])
+                subjects.append(used)
+            model.AddAtMostOne(subjects)
+
         # z nur erlaubt, wenn a[c,r] = 1
         for s in local_slots:
             for r in range(R):
@@ -1282,10 +1332,31 @@ class ColloquiumScheduler:
             for r in range(R):
                 model.Add(sum(z[(s, r, c)] for c in slot_clusters[s]) <= 1)
 
+        if refine:
+            regular = self.config.default_max_per_day
+            exceptions = self.config.teachers_allow_5_per_day
+            exception_limit = max(regular, self.config.exception_max_per_day)
+            for start in local_slots:
+                for limit in {regular, exception_limit}:
+                    window = range(start, start + limit + 1)
+                    if not all(slot in slot_clusters for slot in window):
+                        continue
+                    regular_clusters = {
+                        exam_to_cluster[exam.idx] for exam, slot in day_exams
+                        if slot in window and exam.pruefer not in exceptions
+                    }
+                    for r in range(R):
+                        occupied = sum(z[slot, r, c] for slot in window for c in slot_clusters[slot])
+                        if limit == exception_limit:
+                            model.Add(occupied <= limit)
+                        else:
+                            for cluster in regular_clusters:
+                                model.Add(occupied + a[cluster][r] <= limit + 1)
+
         # Bei aktivem Wunsch zuerst die Zahl der Räume minimieren und die
         # Raumreihenfolge nur als Tie-Breaker verwenden.
         a_order_term = sum((r + 1) * a[c][r] for c in range(K) for r in range(R))
-        if self.config.soft_minimize_rooms_used:
+        if self.config.soft_minimize_rooms_used or refine:
             used_room = [model.NewBoolVar(f"used_r{r}") for r in range(R)]
             for c in range(K):
                 for r in range(R):
@@ -1293,14 +1364,35 @@ class ColloquiumScheduler:
             # Die Raumreihenfolge-Summe liegt höchstens bei K * R.
             # Ein Faktor darüber macht die Raumanzahl lexikografisch vorrangig.
             room_count_weight = K * R + 1
-            model.Minimize(room_count_weight * sum(used_room) + a_order_term)
+            room_cost = room_count_weight * sum(used_room) + a_order_term
+            if refine:
+                by_subject_slot = defaultdict(list)
+                for exam, slot in day_exams:
+                    by_subject_slot[subject_core(exam.fach), slot].append(exam_to_cluster[exam.idx])
+                adjacent = []
+                for (subject, slot), left in by_subject_slot.items():
+                    for c in left:
+                        for other in by_subject_slot.get((subject, slot + 1), ()):
+                            if c == other:
+                                continue  # Bereits im selben Cluster und damit im selben Raum.
+                            for r in range(R):
+                                same_room = model.NewBoolVar("fachfolge")
+                                model.AddMinEquality(same_room, [a[c][r], a[other][r]])
+                                adjacent.append(same_room)
+                model.Minimize(room_cost - (room_count_weight * (R + 1)) * sum(adjacent))
+            else:
+                model.Minimize(room_cost)
         else:
             # Die früheren Raumlückenvariablen konnten im Minimierungsmodell stets 0 bleiben.
             model.Minimize(a_order_term)
 
         solver = cp_model.CpSolver()
-        solver.parameters.max_time_in_seconds = MIP_ROOM_SOLVER_LIMIT
-        solver.parameters.num_search_workers = MIP_ROOM_SOLVER_WORKER
+        if refine or deadline is not None:
+            time_limit = solve_deadline - time.monotonic()
+            if time_limit <= 0:
+                return {exam.idx: None for exam, _ in day_exams}
+        solver.parameters.max_time_in_seconds = time_limit
+        solver.parameters.num_search_workers = 1 if refine else MIP_ROOM_SOLVER_WORKER
         solver.parameters.log_search_progress = False
         solver.parameters.log_to_stdout = False
 
@@ -1340,7 +1432,7 @@ class ColloquiumScheduler:
         #for var, val in hints_a + hints_z:
         #    model.AddHint(var, val)
         
-        status = solver.Solve(model)
+        status = cp_model.INFEASIBLE if impossible else solver.Solve(model)
         if status == cp_model.INFEASIBLE or impossible:
             vprint(f"Raumvergabe für {DAYS[d]} (Woche {w}): Anforderungen zu hoch – es wird eine einfache Zuweisung versucht.")
             # Zusatzdiagnose: maximal gleichzeitige Cluster vs. Räume
@@ -1352,7 +1444,7 @@ class ColloquiumScheduler:
                 pass
         elif status in (cp_model.OPTIMAL, cp_model.FEASIBLE):
             vprint(f"Raumvergabe für {DAYS[d]} (Woche {w}): Räume wurden passend verteilt.")
-            if status == cp_model.FEASIBLE:
+            if status == cp_model.FEASIBLE and not refine:
                 self.feedback["room_notes"].append(f"{DAYS[d]}{w}: gültige Raumzuweisung gefunden; "
                                                     "beste Raumqualität innerhalb der Rechenzeit nicht nachgewiesen.")
 
@@ -1368,49 +1460,30 @@ class ColloquiumScheduler:
                     room_name = self.params.rooms[c % R] if R > 0 else None
                 assign[c] = room_name
 
-        elif status == cp_model.INFEASIBLE or impossible:
+        elif not refine:
             self.feedback["room_notes"].append(
-                f"{DAYS[d]}{w}: Raumkonstanz der Ausschuss-/Themencluster nicht erfüllbar; "
-                "ersatzweise einfache Raumzuweisung. Prüfen Sie Räume oder Ausschussbesetzung.")
-            cluster_fixed_room = {}
-            for s in local_slots:
-                used_rooms = set()
-                c_order = sorted(slot_clusters[s])
-                for c in c_order:
-                    r_choice = cluster_fixed_room.get(c, None)
-                    if r_choice is not None and r_choice < R and r_choice not in used_rooms:
-                        used_rooms.add(r_choice)
-                        continue
-                    chosen = None
-                    for r in range(R):
-                        if r not in used_rooms:
-                            chosen = r
-                            break
-                    if chosen is not None:
-                        used_rooms.add(chosen)
-                        cluster_fixed_room[c] = chosen
-                    else:
-                        cluster_fixed_room.setdefault(c, None)
-            for c in range(K):
-                r_idx = cluster_fixed_room.get(c, None)
-                assign[c] = self.params.rooms[r_idx] if r_idx is not None and r_idx < R else None
-        else:
-            self.feedback["room_notes"].append(
-                f"{DAYS[d]}{w}: Raumvergabe mit Status {status_to_str(status)}, keine gültige Raumlösung. "
-                + ("Erhöhen Sie die Raum-Rechenzeit; Unlösbarkeit ist nicht nachgewiesen."
-                   if status == cp_model.UNKNOWN else "Prüfen Sie das Raummodell: " + model.Validate()))
-            for c in range(K):
-                # UNKNOWN/MODEL_INVALID haben keine auswertbaren Variablenwerte.
-                assign[c] = None
+                f"{DAYS[d]}{w}: Keine vollständige Raumzuweisung ({status_to_str(status)}). "
+                "Fachreine Teilzuteilung, übrige Prüfungen kommen auf den Parkplatz.")
+            room_subjects = {}
+            occupied = defaultdict(set)
+            partial = {}
+            for subjects in sorted(cluster_subjects, key=lambda group: -max(map(len, group.values()))):
+                for subject, exams in sorted(subjects.items(), key=lambda entry: -len(entry[1])):
+                    slots = {slot for _, slot in exams}
+                    room = next((r for r in rooms if room_subjects.get(r, subject) == subject
+                                 and not slots & occupied[r]), None)
+                    if room is not None:
+                        room_subjects[room] = subject
+                        for exam_id, slot in exams:
+                            if slot not in occupied[room]:
+                                partial[exam_id] = room
+                                occupied[room].add(slot)
+                        break
+            return {e.idx: partial.get(e.idx) for e, _ in day_exams}
 
         exam_to_room: Dict[int, Optional[str]] = {}
-        for (e, _) in day_exams:
-            cid = None
-            for cc, members in enumerate(clusters):
-                if e.idx in members:
-                    cid = cc
-                    break
-            exam_to_room[e.idx] = assign.get(cid, None)
+        for e, _ in day_exams:
+            exam_to_room[e.idx] = assign.get(exam_to_cluster[e.idx])
 
         used_by_slot_room: Dict[Tuple[int, str], int] = {}
         for (e, s_local) in day_exams:
@@ -1423,6 +1496,387 @@ class ColloquiumScheduler:
             else:
                 used_by_slot_room[key] = e.idx
         return exam_to_room
+
+    def _refine_schedule(self, slots_by_exam, room_by_exam):
+        """Search a few two-day neighborhoods of the timed schedule."""
+        if not self.params.rooms or not all(slots_by_exam[e.idx] is not None for e in self.exams):
+            return slots_by_exam, room_by_exam
+
+        budget = getattr(self, "_refinement_time_budget", 60 * REFINEMENT_BUDGET_SHARE)
+        started = time.monotonic()
+        deadline = started + budget
+        # Keep the previous ratio between block search, pair search and slot adjustment.
+        merge_deadline = started + budget * (6 / 42)
+        pair_search_deadline = deadline - budget * (4 / 42) if self.config.soft_prefer_second_slot_start else deadline
+        room_budget_by_day = defaultdict(lambda: MIP_ROOM_SOLVER_LIMIT * REFINEMENT_BUDGET_SHARE)
+
+        def refine_rooms(exams, w, d, phase_deadline):
+            began = time.monotonic()
+            available = min(room_budget_by_day[w, d], phase_deadline - began)
+            if available <= 0:
+                return {exam.idx: None for exam, _ in exams}
+            rooms = self.assign_rooms_for_day_mip(exams, w, d, refine=True, deadline=began + available)
+            room_budget_by_day[w, d] -= time.monotonic() - began
+            return rooms
+
+        def events(slots):
+            result = defaultdict(list)
+            for exam in self.exams:
+                w, d, slot = self.all_slots[slots[exam.idx]]
+                result[w, d].append((exam, slot))
+            return result
+
+        def excessive_blocks(exams, rooms):
+            tracks = defaultdict(list)
+            for exam, slot in exams:
+                room = rooms.get(exam.idx)
+                if room:
+                    tracks[room].append((slot, exam))
+            for track in tracks.values():
+                track.sort(key=lambda entry: entry[0])
+                run = []
+                for slot, exam in track:
+                    if run and slot != run[-1][0] + 1:
+                        if not self._refinement_block_fits(run):
+                            yield run
+                        run = []
+                    run.append((slot, exam))
+                if not self._refinement_block_fits(run):
+                    yield run
+
+        # The first room round may have joined blocks without prospective assessors.
+        room_by_exam = dict(room_by_exam)
+        for (w, d), exams in events(slots_by_exam).items():
+            excessive = list(excessive_blocks(exams, room_by_exam))
+            if not excessive:
+                continue
+            reassigned = refine_rooms(exams, w, d, pair_search_deadline)
+            if all(reassigned.values()) and not any(excessive_blocks(exams, reassigned)):
+                room_by_exam.update(reassigned)
+                continue
+            # Prefer trimming an edge so a remaining examiner block stays contiguous.
+            parked_for_block = 0
+            while excessive:
+                for run in excessive:
+                    if self._refinement_block_fits(run[:-1]):
+                        removed = run[-1][1]
+                    elif self._refinement_block_fits(run[1:]):
+                        removed = run[0][1]
+                    else:
+                        removed = run[len(run) // 2][1]
+                    room_by_exam[removed.idx] = None
+                    parked_for_block += 1
+                excessive = list(excessive_blocks(exams, room_by_exam))
+            self.feedback["room_notes"].append(
+                f"{DAYS[d]}{w}: {parked_for_block} Prüfungen wegen des Tageslimits für geplanten Beisitz "
+                "vorläufig ohne Raum."
+            )
+
+        def score(slots, days, rooms):
+            by_person = Counter()
+            start_cost = 0
+            joins = 0
+            interleaved = set()
+            room_counts = []
+
+            def count_run(run):
+                count = self._subject_joins(run)
+                if count is None:
+                    interleaved.add(frozenset(exam.idx for _, exam in run))
+                    return 0
+                return count
+
+            for exams in days.values():
+                people = set()
+                tracks = defaultdict(list)
+                for exam, slot in exams:
+                    people.update(exam_staff(exam.pruefer, exam.beisitzer))
+                    room = rooms.get(exam.idx)
+                    if room:
+                        tracks[room].append((slot, exam))
+                by_person.update(people)
+                room_counts.append(len(tracks))
+                for track in tracks.values():
+                    track.sort(key=lambda entry: entry[0])
+                    run = []
+                    for slot, exam in track:
+                        if run and (slot != run[-1][0] + 1 or subject_core(exam.fach) != subject_core(run[-1][1].fach)):
+                            joins += count_run(run)
+                            run = []
+                        if not run:
+                            start_cost += self._refinement_start_cost(slot)
+                        run.append((slot, exam))
+                    joins += count_run(run)
+            soft_cost = self._refinement_soft_cost(slots, days)
+            return (sum(by_person.values()), -joins, max(room_counts, default=0),
+                    sum(room_counts), soft_cost, start_cost), by_person, interleaved
+
+        best, person_days, interleaved = score(slots_by_exam, events(slots_by_exam), room_by_exam)
+        initial = best
+        parked = sum(not room_by_exam.get(e.idx) for e in self.exams)
+
+        def improvement(slots, rooms):
+            value, counts, mixed = score(slots, events(slots), rooms)
+            unassigned = sum(not rooms.get(e.idx) for e in self.exams)
+            adds_day = any(count > person_days[p] for p, count in counts.items())
+            if mixed <= interleaved and (unassigned < parked or (
+                unassigned == parked and value < best and (value[0] < best[0] or not adds_day)
+            )):
+                return (unassigned, value), counts, mixed
+
+        def accept(slots, rooms, result):
+            nonlocal slots_by_exam, room_by_exam, parked, best, person_days, interleaved
+            slots_by_exam, room_by_exam = slots, rooms
+            (parked, best), person_days, interleaved = result
+
+        def try_direct(candidates, deadline, *, start_only=False):
+            ranked = []
+            for slots, rooms in candidates:
+                if time.monotonic() >= deadline:
+                    break
+                result = improvement(slots, rooms)
+                if result:
+                    value = result[0][1]
+                    if start_only and (value[-1] >= best[-1] or value[:-1] > best[:-1]):
+                        continue
+                    ranked.append((result, slots, rooms))
+            for result, slots, rooms in sorted(ranked, key=lambda entry: entry[0][0]):
+                remaining = deadline - time.monotonic()
+                if remaining <= 0:
+                    break
+                model = self._time_model(subject_rooms=not getattr(self, "_partial_room_time_plan", False))
+                model.ClearObjective()
+                for exam_id, gslot in slots.items():
+                    model.Add(self.x[exam_id, gslot] == 1)
+                solver = cp_model.CpSolver()
+                solver.parameters.num_search_workers = 1
+                remaining = deadline - time.monotonic()
+                if remaining <= 0:
+                    break
+                solver.parameters.max_time_in_seconds = remaining
+                if solver.Solve(model) in (cp_model.OPTIMAL, cp_model.FEASIBLE):
+                    accept(slots, rooms, result)
+                    return True
+            return False
+
+        while time.monotonic() < merge_deadline and try_direct(
+            self._refinement_room_moves(slots_by_exam, room_by_exam, merge=True), merge_deadline
+        ):
+            pass
+
+        days = events(slots_by_exam)
+        days_with_parked = {day for day, exams in days.items() if any(not room_by_exam.get(e.idx) for e, _ in exams)}
+        people = {day: {p for e, _ in exams for p in exam_staff(e.pruefer, e.beisitzer)}
+                  for day, exams in days.items()}
+        subjects = {day: {subject_core(e.fach) for e, _ in exams} for day, exams in days.items()}
+        pairs = sorted(combinations(sorted(self.day_to_gslots), 2), key=lambda pair: (
+            -sum(day in days_with_parked for day in pair),
+            -len(people.get(pair[0], set()) & people.get(pair[1], set())),
+            -len(subjects.get(pair[0], set()) & subjects.get(pair[1], set())),
+            pair,
+        ))
+        pairs = pairs[:8]
+        for index, pair in enumerate(pairs):
+            now = time.monotonic()
+            if now >= pair_search_deadline:
+                break
+            pair_deadline = now + (pair_search_deadline - now) / (len(pairs) - index)
+            days = events(slots_by_exam)
+            movable = [e for day in pair for e, _ in days.get(day, ())]
+            if not movable:
+                continue
+            model = self._time_model(subject_rooms=not getattr(self, "_partial_room_time_plan", False))
+            search_slots = [g for day in pair for g in self.day_to_gslots[day]]
+            movable_ids = {e.idx for e in movable}
+            for exam in self.exams:
+                g = slots_by_exam[exam.idx]
+                if exam.idx in movable_ids:
+                    model.Add(sum(self.x[exam.idx, s] for s in search_slots) == 1)
+                    model.AddHint(self.x[exam.idx, g], 1)
+                else:
+                    model.Add(self.x[exam.idx, g] == 1)
+
+            used_days = []
+            start_costs = []
+            start_bound = 0
+            for (person, w, d), data in self._teacher_day_struct.items():
+                if person and (w, d) in pair:
+                    used = model.NewBoolVar("einsatztag")
+                    occupied = data["b"]
+                    model.AddMaxEquality(used, occupied)
+                    used_days.append(used)
+                    for slot, current in enumerate(occupied):
+                        cost = self._refinement_start_cost(slot)
+                        if not cost:
+                            continue
+                        start = current
+                        if slot:
+                            previous = occupied[slot - 1]
+                            start = model.NewBoolVar("beginn")
+                            model.AddMinEquality(start, [current, previous.Not()])
+                        start_costs.append(cost * start)
+                        start_bound += cost
+
+            subject_exams = defaultdict(list)
+            for exam in movable:
+                subject_exams[subject_core(exam.fach)].append(exam)
+            joins = []
+            for exams in subject_exams.values():
+                if len(exams) < 2:
+                    continue
+                for day in pair:
+                    gs = self.day_to_gslots[day]
+                    for left, right in zip(gs, gs[1:]):
+                        joined = model.NewIntVar(0, len(exams), "fachfolge_zeit")
+                        model.AddMinEquality(joined, [sum(self.x[e.idx, g] for e in exams) for g in (left, right)])
+                        joins.append(joined)
+            room_count = len(self.params.rooms)
+            daily_peaks = []
+            for day in pair:
+                peak = model.NewIntVar(0, room_count, "tagesmaximum")
+                for g in self.day_to_gslots[day]:
+                    model.Add(sum(self.x[e.idx, g] for e in movable) <= peak)
+                daily_peaks.append(peak)
+            peak = model.NewIntVar(0, room_count, "parallelspitze")
+            model.AddMaxEquality(peak, daily_peaks)
+            room_weight = len(pair) * room_count + 1
+            room_proxy = room_weight * peak + sum(daily_peaks)
+            higher_goals = (len(movable) + 1) * sum(used_days) - sum(joins)
+            day_deviations = []
+            if DAY_WEIGHT_BALANCE > 0:
+                for day in pair:
+                    target = getattr(self, "_day_targets", {}).get(day)
+                    if target is not None:
+                        deviation = model.NewIntVar(0, max(target, len(movable)), "tagesabweichung")
+                        count = sum(self.x[e.idx, g] for e in movable for g in self.day_to_gslots[day])
+                        model.AddAbsEquality(deviation, count - target)
+                        day_deviations.append(deviation)
+            # Mit zwei Tagen und konstanter Prüfungszahl schwankt die Summe um höchstens 2 * len(movable).
+            balance_weight = 2 * len(movable) + 1 if day_deviations else 1
+            model.Minimize((((room_count + 1) * room_weight * higher_goals + room_proxy)
+                            * balance_weight + sum(day_deviations)) * (start_bound + 1) + sum(start_costs))
+            solver = cp_model.CpSolver()
+            solver.parameters.num_search_workers = 1
+            remaining = pair_deadline - time.monotonic()
+            if remaining <= 0:
+                continue
+            solver.parameters.max_time_in_seconds = remaining / 2
+            if solver.Solve(model) not in (cp_model.OPTIMAL, cp_model.FEASIBLE):
+                continue
+            candidate = dict(slots_by_exam)
+            for exam in movable:
+                candidate[exam.idx] = next(g for g in search_slots if solver.BooleanValue(self.x[exam.idx, g]))
+            candidate_days = events(candidate)
+            candidate_rooms = dict(room_by_exam)
+            active_days = [(w, d) for w, d in pair if candidate_days.get((w, d))]
+            for index, (w, d) in enumerate(active_days):
+                now = time.monotonic()
+                room_deadline = now + (pair_deadline - now) / (len(active_days) - index)
+                candidate_rooms.update(refine_rooms(candidate_days[w, d], w, d, room_deadline))
+            if any(not candidate_rooms.get(e.idx) for e in movable):
+                continue
+            result = improvement(candidate, candidate_rooms)
+            if result:
+                accept(candidate, candidate_rooms, result)
+
+        if self.config.soft_prefer_second_slot_start:
+            while time.monotonic() < deadline and try_direct(
+                self._refinement_room_moves(slots_by_exam, room_by_exam, merge=False), deadline, start_only=True
+            ):
+                pass
+        vprint(f"Nachoptimierung (Einsatztage, Fachanschlüsse, maximale Räume pro Tag, Raumtage): "
+               f"{(initial[0], -initial[1], *initial[2:4])} → {(best[0], -best[1], *best[2:4])}.")
+        return slots_by_exam, room_by_exam
+
+    def _refinement_room_moves(self, slots, rooms, *, merge):
+        tracks = defaultdict(list)
+        staff_rooms = defaultdict(set)
+        for exam in self.exams:
+            room = rooms.get(exam.idx)
+            if room:
+                w, d, slot = self.all_slots[slots[exam.idx]]
+                tracks[(w, d), room].append((slot, exam))
+                for person in exam_staff(exam.pruefer, exam.beisitzer):
+                    staff_rooms[(w, d), person].add(room)
+        by_subject = defaultdict(list)
+        for key, track in tracks.items():
+            track.sort(key=lambda entry: entry[0])
+            subjects = {subject_core(exam.fach) for _, exam in track}
+            if len(subjects) == 1:
+                by_subject[next(iter(subjects))].append(key)
+            if not merge:
+                (day, room) = key
+                first = track[0][0]
+                for start in range(len(self.day_to_gslots[day]) - track[-1][0] + first):
+                    if start != first:
+                        candidate = dict(slots)
+                        for slot, exam in track:
+                            candidate[exam.idx] = self.day_to_gslots[day][start + slot - first]
+                        yield candidate, rooms
+        if not merge:
+            return
+        for keys in by_subject.values():
+            for first, second in combinations(keys, 2):
+                for source, target in ((first, second), (second, first)):
+                    day, room = target
+                    combined = tracks[source] + tracks[target]
+                    search_slots = self.day_to_gslots[day]
+                    if len(combined) > len(search_slots):
+                        continue
+                    allowed_rooms = {room}
+                    if source[0] == day:
+                        allowed_rooms.add(source[1])
+                    if any(staff_rooms[day, person] - allowed_rooms for _, exam in combined
+                           for person in exam_staff(exam.pruefer, exam.beisitzer)):
+                        continue
+                    for block in (combined, tracks[target] + tracks[source]):
+                        if self._subject_joins(block) is None:
+                            continue
+                        if not self._refinement_block_fits(block):
+                            continue
+                        for start in range(len(search_slots) - len(block) + 1):
+                            candidate, assignment = dict(slots), dict(rooms)
+                            for offset, (_, exam) in enumerate(block):
+                                candidate[exam.idx] = search_slots[start + offset]
+                                assignment[exam.idx] = room
+                            yield candidate, assignment
+
+    def _refinement_block_fits(self, block):
+        length = len(block)
+        if length <= self.config.default_max_per_day:
+            return True
+        return (length <= self.config.exception_max_per_day
+                and all(exam.pruefer in self.config.teachers_allow_5_per_day for _, exam in block))
+
+    def _refinement_soft_cost(self, slots, days):
+        cost = max(0, DAY_WEIGHT_BALANCE) * sum(
+            abs(len(days.get(day, ())) - target) for day, target in getattr(self, "_day_targets", {}).items()
+        )
+        cost += PERM_ADJACENCY_WEIGHT * sum(
+            max(0, abs(slots[first.idx] - slots[second.idx]) - 1)
+            for first, second in getattr(self, "_permutation_pairs", ())
+        )
+        desired = self.config.soft_desired_gap_days_same_student
+        if desired:
+            student_days = defaultdict(list)
+            for day, exams in days.items():
+                for exam, _ in exams:
+                    student_days[exam.schueler].append((day[0] - 1) * 7 + day[1])
+            cost += sum(max(0, desired - abs(a - b)) for values in student_days.values()
+                        for a, b in combinations(values, 2))
+        return cost
+
+    def _refinement_start_cost(self, slot):
+        if not self.config.soft_prefer_second_slot_start:
+            return 0
+        weight = max(1, int(self.config.weight_prefer_second_slot))
+        return weight * abs(slot - 1)
+
+    @staticmethod
+    def _subject_joins(run):
+        examiners = [exam.pruefer for _, exam in run]
+        sections = [p for i, p in enumerate(examiners) if i == 0 or p != examiners[i - 1]]
+        return max(0, len(run) - 1) if len(sections) == len(set(sections)) else None
 
     def extract_schedule(self, solver: cp_model.CpSolver) -> List[Dict]:
         e_to_gslot = {}
@@ -1448,6 +1902,13 @@ class ColloquiumScheduler:
                 continue
             day_mapping = self.assign_rooms_for_day_mip(lst, w, d)
             e_to_room.update(day_mapping)
+
+        refined_slots, e_to_room = self._refine_schedule(e_to_gslot, e_to_room)
+        if refined_slots != e_to_gslot:
+            self.feedback["wishes"] = self._solution_wishes(
+                {exam_id: self.all_slots[g] for exam_id, g in refined_slots.items()}
+            )
+        e_to_gslot = refined_slots
 
         schedule = []
         for e in self.exams:

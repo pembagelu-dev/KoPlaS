@@ -1,6 +1,4 @@
-Version = "1.2.10 (Build 64)"
-
-# Build 64: Weiches Ziel „Min. Räume“ in der täglichen Raumvergabe umsetzen.
+Version = "1.2.10 (Build 68)"
 
 import sys
 import os
@@ -44,6 +42,10 @@ import report as REP     # Statistik-Report
 DAYS = ["Mo", "Di", "Mi", "Do", "Fr"]
 DAY_INDEX = {d: i for i, d in enumerate(DAYS)}
 WEEKS = [1, 2]
+
+
+def starts_outside_preferred_slot(slot, subject, previous_subject):
+    return slot != 1 and subject != previous_subject
 
 
 def grouping_exam_chunks(exams: List["Exam"], block_size: Optional[int]) -> List[List["Exam"]]:
@@ -1640,11 +1642,15 @@ class DataController(QObject):
         # Hilfsstrukturen
         # Map (w,d,s) -> Liste ExamIdx im Slot (über Räume hinweg, zur Ressourcenkollision)
         slot_map: Dict[Tuple[int,int,int], List[int]] = {}
+        subject_by_cell = {}
         for it in planned:
             w = int(it.Woche); d = DAY_INDEX.get(it.Tag, None); s = int(it.SlotIndex)
             if d is None:
                 continue
             slot_map.setdefault((w,d,s), []).append(it.ExamIdx)
+            exam = exam_by_idx.get(it.ExamIdx)
+            if exam is not None:
+                subject_by_cell[w, d, s, it.Raum] = K.subject_core(exam.Fach)
 
         ignore_empty_beis = bool(getattr(c, "ignore_empty_beisitzer", True))
         teachers_allow_5 = set(c.teachers_allow_5_per_day or [])
@@ -1659,6 +1665,15 @@ class DataController(QObject):
                 cur_level = level
             msgs = msgs + [msg]
             cmap[idx] = (cur_level, msgs)
+
+        subjects_by_room = defaultdict(set)
+        rooms_by_person = defaultdict(set)
+        for it in planned:
+            ex = exam_by_idx.get(it.ExamIdx)
+            if ex:
+                subjects_by_room[it.Woche, it.Tag, it.Raum].add(K.subject_core(ex.Fach))
+                for person in K.exam_staff(ex.Pruefer, ex.Beisitzer):
+                    rooms_by_person[it.Woche, it.Tag, person].add(it.Raum)
 
         # Hilfskarten:
         # - Tage pro Person (rollenübergreifend) für harte K-Regel
@@ -1706,6 +1721,12 @@ class DataController(QObject):
                 continue
                 
             # Harte Regeln
+            if len(subjects_by_room[it.Woche, it.Tag, it.Raum]) > 1:
+                mark(it.ExamIdx, "hard", "Mehrere Fachkerne im selben Raum am selben Tag")
+            for person in sorted(K.exam_staff(ex.Pruefer, ex.Beisitzer)):
+                if len(rooms_by_person[it.Woche, it.Tag, person]) > 1:
+                    mark(it.ExamIdx, "hard", f"Raumwechsel am selben Tag ({person})")
+
             # 1) No-Exam-Days
             if c.hard_no_exam_days_enabled:
                 tok = f"{DAYS[d]}{w}"
@@ -1792,35 +1813,11 @@ class DataController(QObject):
 
             # Weiche Regeln
             # 1) Start im 2. Slot (weich)
-            if c.soft_prefer_second_slot_start:
-                # Sammle alle Slot-Indizes dieses Prüfers an diesem Tag
-                # Rollenübergreifend pro Person (Prüfer und Beisitzer), leere Beisitzer optional ignorieren
-                persons: List[str] = []
-                if ex.Pruefer:
-                    persons.append(ex.Pruefer)
-                be_txt = (ex.Beisitzer or "").strip()
-                if not (getattr(c, "ignore_empty_beisitzer", True) and be_txt == "") and be_txt != "":
-                    persons.append(be_txt)
-                # Für jede betroffene Person prüfen, ob deren erste Prüfung an diesem Tag in Slot 0 oder 1 liegt
-                for person in persons:
-                    p_slots: List[int] = []
-                    for jt in planned:
-                        o = exam_by_idx.get(jt.ExamIdx)
-                        if not o:
-                            continue
-                        if jt.Woche == w and jt.Tag == DAYS[d] and jt.SlotIndex is not None:
-                            # Person beteiligt als Prüfer oder Beisitzer (rollenübergreifend)
-                            o_be = (o.Beisitzer or "").strip()
-                            if o.Pruefer == person or (o_be == person and not (getattr(c, "ignore_empty_beisitzer", True) and o_be == "")):
-                                p_slots.append(int(jt.SlotIndex))
-                    if p_slots:
-                        earliest = min(p_slots)
-                        # Keine Verletzung, wenn früheste Beteiligung Slot 0 oder 1 ist
-                        if earliest not in (0, 1):
-                            mark(it.ExamIdx, "soft", "Start nicht im 2. Slot")
-                            # Einmalige Markierung genügt; weitere Personen müssen nicht geprüft werden
-                            break
-            
+            if c.soft_prefer_second_slot_start and starts_outside_preferred_slot(
+                s, K.subject_core(ex.Fach), subject_by_cell.get((w, d, s - 1, it.Raum))
+            ):
+                mark(it.ExamIdx, "soft", "Start nicht im 2. Slot")
+
             # 2) gewünschter Abstand gleiche/r Schüler/in (weich)
             if c.soft_desired_gap_days_same_student is not None:
                 desired = int(c.soft_desired_gap_days_same_student)
@@ -2124,31 +2121,36 @@ class RightModel(QAbstractTableModel):
             to_w, to_d, to_s = self.rows[row]
             to_room = self.rooms[col]
 
-            # Nur ein markierter, zusammenhängender Block desselben Raum-Tages darf gemeinsam wandern.
-            starts = [entry for entry in block if isinstance(entry.get("from"), (list, tuple)) and len(entry["from"]) == 4]
-            if len(starts) != len(block) or not starts:
-                return False
-            source_week, source_day, source_room = starts[0]["from"][0], starts[0]["from"][1], starts[0]["from"][3]
-            if any(entry["from"][0] != source_week or entry["from"][1] != source_day or entry["from"][3] != source_room for entry in starts):
-                self.dropped.emit(row, col, ex_idx, "Markierte Prüfungen müssen aus demselben Raum-Tagesblock stammen")
-                return False
-            block_ids = [entry["ExamIdx"] for entry in starts]
-            is_block_move = len(block_ids) > 1
-            if ex_idx not in block_ids:
-                return False
-            source_slots = [int(entry["from"][2]) for entry in starts]
-            if is_block_move and (len(set(source_slots)) != len(source_slots) or sorted(source_slots) != list(range(min(source_slots), max(source_slots) + 1))):
-                self.dropped.emit(row, col, ex_idx, "Markierte Prüfungen müssen zusammenhängend sein")
-                return False
-            if is_block_move and (to_w, to_d) != (source_week, source_day):
-                self.dropped.emit(row, col, ex_idx, "Verschieben ist nur innerhalb derselben Woche und desselben Tages möglich")
-                return False
-            anchor_slot = int(next(entry["from"][2] for entry in starts if entry["ExamIdx"] == ex_idx))
-            slot_delta = int(to_s) - anchor_slot
-            destinations = [
-                (entry["ExamIdx"], int(entry["from"][2]) + slot_delta if is_block_move else int(to_s))
-                for entry in starts
-            ]
+            if payload.get("from") == ["PARKING"] and not payload.get("block"):
+                block_ids = [ex_idx]
+                is_block_move = False
+                destinations = [(ex_idx, to_s)]
+            else:
+                # Nur ein markierter, zusammenhängender Block desselben Raum-Tages darf gemeinsam wandern.
+                starts = [entry for entry in block if isinstance(entry.get("from"), (list, tuple)) and len(entry["from"]) == 4]
+                if len(starts) != len(block) or not starts:
+                    return False
+                source_week, source_day, source_room = starts[0]["from"][0], starts[0]["from"][1], starts[0]["from"][3]
+                if any(entry["from"][0] != source_week or entry["from"][1] != source_day or entry["from"][3] != source_room for entry in starts):
+                    self.dropped.emit(row, col, ex_idx, "Markierte Prüfungen müssen aus demselben Raum-Tagesblock stammen")
+                    return False
+                block_ids = [entry["ExamIdx"] for entry in starts]
+                is_block_move = len(block_ids) > 1
+                if ex_idx not in block_ids:
+                    return False
+                source_slots = [int(entry["from"][2]) for entry in starts]
+                if is_block_move and (len(set(source_slots)) != len(source_slots) or sorted(source_slots) != list(range(min(source_slots), max(source_slots) + 1))):
+                    self.dropped.emit(row, col, ex_idx, "Markierte Prüfungen müssen zusammenhängend sein")
+                    return False
+                if is_block_move and (to_w, to_d) != (source_week, source_day):
+                    self.dropped.emit(row, col, ex_idx, "Verschieben ist nur innerhalb derselben Woche und desselben Tages möglich")
+                    return False
+                anchor_slot = int(next(entry["from"][2] for entry in starts if entry["ExamIdx"] == ex_idx))
+                slot_delta = int(to_s) - anchor_slot
+                destinations = [
+                    (entry["ExamIdx"], int(entry["from"][2]) + slot_delta if is_block_move else int(to_s))
+                    for entry in starts
+                ]
             if any(slot < 0 or slot >= self.dc.settings.time.n_slots for _, slot in destinations):
                 return False
             for moving_id, target_slot in destinations:
@@ -2159,7 +2161,7 @@ class RightModel(QAbstractTableModel):
 
             # Bestehende Regeln färben Ziele live; beim Drop blockiert ausschließlich Raumbelegung.
             ok, hard_reason, soft_reasons = self._check_move(
-                ex_idx, to_w, to_d, to_s, to_room, ignore_exam_ids=set(block_ids)
+                ex_idx, to_w, to_d, to_s, to_room, ignore_exam_ids=set(block_ids), destinations=destinations
             )
 
             before_states = {}
@@ -2257,23 +2259,23 @@ class RightModel(QAbstractTableModel):
                 origin = drag_block.get("from")
                 if origin and len(drag_block.get("block", [])) > 1 and (w, d) != (origin[0], origin[1]):
                     return COLOR_HARD_FORBIDDEN
-                ok, hard_reason, soft_reasons = self._check_move(
-                    drag_idx, w, d, s, room,
-                    ignore_exam_ids={entry["ExamIdx"] for entry in drag_block.get("block", [])}
-                )
+                destinations = None
                 if origin and len(drag_block.get("block", [])) > 1:
-                    anchor_slot = int(origin[2])
-                    delta = s - anchor_slot
-                    ids = {entry["ExamIdx"] for entry in drag_block["block"]}
-                    for entry in drag_block["block"]:
-                        target_slot = int(entry["from"][2]) + delta
+                    delta = s - int(origin[2])
+                    destinations = [(entry["ExamIdx"], int(entry["from"][2]) + delta)
+                                    for entry in drag_block["block"]]
+                    ids = {exam_id for exam_id, _ in destinations}
+                    for _, target_slot in destinations:
                         if target_slot < 0 or target_slot >= self.dc.settings.time.n_slots:
-                            ok, hard_reason = False, "Block liegt außerhalb des Tages"
-                            break
+                            return COLOR_HARD_FORBIDDEN
                         occupied = self.cell_map.get((w, d, target_slot, room))
                         if occupied is not None and occupied not in ids:
-                            ok, hard_reason = False, "Ziel-Slot ist bereits belegt"
-                            break
+                            return COLOR_HARD_FORBIDDEN
+                ok, hard_reason, soft_reasons = self._check_move(
+                    drag_idx, w, d, s, room,
+                    ignore_exam_ids={entry["ExamIdx"] for entry in drag_block.get("block", [])},
+                    destinations=destinations,
+                )
                 if not ok and hard_reason:
                     return COLOR_HARD_FORBIDDEN
                 elif soft_reasons:
@@ -2339,7 +2341,8 @@ class RightModel(QAbstractTableModel):
         return None
 
     def _check_move(self, exam_idx: int, to_w: int, to_d: int, to_s: int, to_room: str,
-                    ignore_exam_ids: Optional[Set[int]] = None) -> Tuple[bool, Optional[str], List[str]]:
+                    ignore_exam_ids: Optional[Set[int]] = None,
+                    destinations: Optional[List[Tuple[int, int]]] = None) -> Tuple[bool, Optional[str], List[str]]:
         ex = self._exam_by_idx(exam_idx)
         if ex is None:
             return False, "Unbekannte Prüfung", []
@@ -2533,40 +2536,23 @@ class RightModel(QAbstractTableModel):
         
         # Start im 2. Slot (weich)
         if c.soft_prefer_second_slot_start:
-            # Sammle alle Slot-Indizes dieses Prüfers an diesem Tag (ohne den verschobenen selbst)
-            # Rollenübergreifend pro Person (Prüfer und Beisitzer), leere Beisitzer optional ignorieren
-            persons: List[str] = []
-            if ex.Pruefer:
-                persons.append(ex.Pruefer)
-            be_txt = (ex.Beisitzer or "").strip()
-            if not (getattr(c, "ignore_empty_beisitzer", True) and be_txt == "") and be_txt != "":
-                persons.append(be_txt)
+            placements = destinations or [(exam_idx, to_s)]
+            moved_ids = {moving_id for moving_id, _ in placements}
+            moved_subjects = {}
+            for moving_id, slot in placements:
+                moving_exam = self._exam_by_idx(moving_id)
+                if moving_exam is not None:
+                    moved_subjects[slot] = K.subject_core(moving_exam.Fach)
 
-            def earliest_for_person(person: str) -> Optional[int]:
-                # Ermittele den frühesten Slot-Index (inkl. des Ziel-Moves) für die Person an diesem Tag
-                slots_for_p: List[int] = []
-                for it in self.dc.schedule:
-                    other = self._exam_by_idx(it.ExamIdx)
-                    if not other or it.Woche is None or it.Tag is None or it.SlotIndex is None:
-                        continue
-                    if int(it.Woche) == to_w and it.Tag == DAYS[to_d]:
-                        o_be = (other.Beisitzer or "").strip()
-                        involved = (other.Pruefer == person) or (o_be == person and not (getattr(c, "ignore_empty_beisitzer", True) and o_be == ""))
-                        if involved:
-                            # Wenn es der gerade verschobene Block ist, ersetze den Slot mit to_s
-                            if it.ExamIdx == exam_idx:
-                                slots_for_p.append(int(to_s))
-                            else:
-                                slots_for_p.append(int(it.SlotIndex))
-                # Falls der verschobene Block noch nicht im Tages-Set war (z. B. aus Parkplatz), hinzufügen
-                if ex.Pruefer == person or ((ex.Beisitzer or "").strip() == person and not (getattr(c, "ignore_empty_beisitzer", True) and (ex.Beisitzer or "").strip() == "")):
-                    slots_for_p.append(int(to_s))
-                return min(slots_for_p) if slots_for_p else None
-
-            # Wenn für irgendeine beteiligte Person der früheste Slot nicht 0 oder 1 ist, Soft-Hinweis hinzufügen
-            for person in persons:
-                earliest = earliest_for_person(person)
-                if earliest is not None and earliest not in (0, 1):
+            for slot, subject in moved_subjects.items():
+                previous_subject = moved_subjects.get(slot - 1)
+                if previous_subject is None:
+                    previous_id = self.cell_map.get((to_w, to_d, slot - 1, to_room))
+                    if previous_id is not None and previous_id not in moved_ids:
+                        previous_exam = self._exam_by_idx(previous_id)
+                        if previous_exam is not None:
+                            previous_subject = K.subject_core(previous_exam.Fach)
+                if starts_outside_preferred_slot(slot, subject, previous_subject):
                     soft.append("Start nicht im 2. Slot")
                     break
 
@@ -5074,7 +5060,6 @@ class TimeDialog(QDialog):
         return t
 
 class ConstraintsDialog(QDialog):
-    # Unverändert – Ihr bestehender, funktionierender Dialog
     def __init__(self, parent, c: ConstraintsSettings, n_slots: int):
         super().__init__(parent)
         self.setWindowTitle("Bedingungen")
@@ -5114,17 +5099,18 @@ class ConstraintsDialog(QDialog):
             else self.spin_max_days.value()
         )
 
-        # Soft
-        self.cb_soft_gap = QCheckBox(); self.cb_soft_gap.setChecked(c.soft_desired_gap_days_same_student is not None)
-        self.spin_soft_gap = QSpinBox(); self.spin_soft_gap.setRange(0, 10); self.spin_soft_gap.setEnabled(self.cb_soft_gap.isChecked())
-        if c.soft_desired_gap_days_same_student is not None:
-            self.spin_soft_gap.setValue(c.soft_desired_gap_days_same_student)
-        self.cb_min_rooms = QCheckBox(); self.cb_min_rooms.setChecked(c.soft_minimize_rooms_used)
         self.edit_allow5 = QLineEdit(", ".join(c.teachers_allow_5_per_day or []))
         max_slots = max(0, int(n_slots or 0))
         self.spin_max_per_day = QSpinBox(); self.spin_max_per_day.setRange(0, max_slots); self.spin_max_per_day.setValue(min(c.default_max_per_day, max_slots))
         self.spin_exception_max_per_day = QSpinBox(); self.spin_exception_max_per_day.setRange(self.spin_max_per_day.value(), max_slots); self.spin_exception_max_per_day.setValue(min(max(c.exception_max_per_day, self.spin_max_per_day.value()), max_slots))
         self.spin_max_per_day.valueChanged.connect(lambda value: self.spin_exception_max_per_day.setRange(value, max_slots))
+
+        # Weiche Regeln
+        self.cb_soft_gap = QCheckBox(); self.cb_soft_gap.setChecked(c.soft_desired_gap_days_same_student is not None)
+        self.spin_soft_gap = QSpinBox(); self.spin_soft_gap.setRange(0, 10); self.spin_soft_gap.setEnabled(self.cb_soft_gap.isChecked())
+        if c.soft_desired_gap_days_same_student is not None:
+            self.spin_soft_gap.setValue(c.soft_desired_gap_days_same_student)
+        self.cb_min_rooms = QCheckBox(); self.cb_min_rooms.setChecked(c.soft_minimize_rooms_used)
         self.cb_pref_second = QCheckBox(); self.cb_pref_second.setChecked(c.soft_prefer_second_slot_start)
         self.spin_pref_weight = QSpinBox(); self.spin_pref_weight.setRange(1, 100); self.spin_pref_weight.setValue(c.weight_prefer_second_slot); self.spin_pref_weight.setEnabled(self.cb_pref_second.isChecked())
         self.cb_ignore_empty_beisitzer = QCheckBox(); self.cb_ignore_empty_beisitzer.setChecked(getattr(c, "ignore_empty_beisitzer", True))
@@ -5157,6 +5143,7 @@ class ConstraintsDialog(QDialog):
         self.cb_soft_gap.toggled.connect(self.spin_soft_gap.setEnabled)
         self.cb_fair.toggled.connect(self.spin_fair.setEnabled)
 
+        form.addRow(QLabel("<b>Harte Regeln</b>"))
         form.addRow("Genau eine Prüfung pro Woche (hart)", self.cb_s1w)
         hl = QHBoxLayout(); hl.addWidget(self.cb_group); hl.addWidget(QLabel("Blockgröße:")); hl.addWidget(self.spin_group)
         form.addRow("Kopplungen (hart)", hl)
@@ -5170,24 +5157,25 @@ class ConstraintsDialog(QDialog):
         form.addRow("Max. Tage pro Prüfer (hart)", hl3)
         form.addRow("Prüfer mit Ausnahme (kommagetrennt, gilt rollenübergreifend)", self.edit_allow_more_days)
         form.addRow("Max. Prüfungstage für ausgewählte Prüfer", self.spin_exception_days)
-        form.addRow(QLabel("—"))
-        hl4 = QHBoxLayout(); hl4.addWidget(self.cb_soft_gap); hl4.addWidget(QLabel("gewünschter Abstand in Tagen:")); hl4.addWidget(self.spin_soft_gap)
-        form.addRow("Abstand gleicher Schüler (weich)", hl4)
-        form.addRow("Min. Räume (weich)", self.cb_min_rooms)
         form.addRow("Prüfungen/Tag für reguläre Prüfer", self.spin_max_per_day)
         form.addRow("Prüfer mit abweichender Prüfungszahl/Tag (kommagetrennt)", self.edit_allow5)
         form.addRow("Prüfungen/Tag für ausgewählte Prüfer", self.spin_exception_max_per_day)
+
+        form.addRow(QLabel("<br><b>Weiche Regeln</b>"))
+        hl4 = QHBoxLayout(); hl4.addWidget(self.cb_soft_gap); hl4.addWidget(QLabel("gewünschter Abstand in Tagen:")); hl4.addWidget(self.spin_soft_gap)
+        form.addRow("Abstand gleicher Schüler (weich)", hl4)
+        form.addRow("Min. Räume (weich)", self.cb_min_rooms)
         hl5 = QHBoxLayout(); hl5.addWidget(self.cb_pref_second); hl5.addWidget(QLabel("Gewicht:")); hl5.addWidget(self.spin_pref_weight)
         form.addRow("Start im 2. Slot (weich)", hl5)
-        form.addRow(QLabel("—"))
-        form.addRow(QLabel(""))
+        form.addRow("Strafe 2. Slot", self.spin_second)
+        form.addRow("Strafe gleichmäßige Tagesverteilung", self.spin_balance)
+
+        form.addRow(QLabel("<br><b>Weitere Einstellungen</b>"))
         form.addRow("Leere Beisitzer ignorieren", self.cb_ignore_empty_beisitzer)
         hl_fair = QHBoxLayout(); hl_fair.addWidget(self.cb_fair); hl_fair.addWidget(QLabel("Slotsumme:")); hl_fair.addWidget(self.spin_fair)
         form.addRow("faire Tagesverteilung", hl_fair)
         form.addRow("Zeitlimit Zuteilung (s)", self.spin_cp_time)
         form.addRow("Zeitlimit Raumoptimierung (s)", self.spin_mip_time)
-        form.addRow("Strafe 2. Slot", self.spin_second)
-        form.addRow("Strafe gleichmäßige Tagesverteilung", self.spin_balance)
 
         layout.addLayout(form)
         box = QDialogButtonBox(QDialogButtonBox.Ok | QDialogButtonBox.Cancel)
@@ -6647,13 +6635,13 @@ def install_live_preview() -> None:
         # posted into the main planning view, including its room MIP results.
         session = preview_sessions.get(id(scheduler))
         solution_number = session["state"]["solution_number"] if session is not None else "?"
-        _log_mip_status(f"Start Raumvergabe für Endlösung #{solution_number}")
+        _log_mip_status(f"Start Raumvergabe und Nachoptimierung für Endlösung #{solution_number}")
         try:
             rows = original_extract_schedule(scheduler, solver)
         except Exception as exc:
             _log_mip_status(f"Raumvergabe für Endlösung #{solution_number} fehlgeschlagen: {exc}")
             raise
-        _log_mip_status(f"Ende Raumvergabe für Endlösung #{solution_number}")
+        _log_mip_status(f"Ende Raumvergabe und Nachoptimierung für Endlösung #{solution_number}")
         if session is not None and rows and all(row.get("Raum") for row in rows):
             solution_number = session["state"]["solution_number"]
             bridge.snapshot_ready.emit({

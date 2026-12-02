@@ -56,8 +56,8 @@ python -m pip install PySide6 pandas ortools python-docx openpyxl
 
 | Datei | Aufgabe |
 | --- | --- |
-| `KoPlaS.py` (1.2.10 Build 64) | Grafische Desktop-Anwendung, Datenverwaltung, interaktive Planung und Exportsteuerung |
-| `kolloPlaner.py` (0.2 Build 17) | Solver-Logik für die Zeit- und Raumplanung mit CP-SAT und MIP |
+| `KoPlaS.py` (1.2.10 Build 68) | Grafische Desktop-Anwendung, Datenverwaltung, interaktive Planung und Exportsteuerung |
+| `kolloPlaner.py` (0.2 Build 19) | Solver-Logik für die Zeit- und Raumplanung mit CP-SAT und MIP |
 | `import_asv.py` (0.1 Build 6) | Einlesen und Umformen von ASV-CSV-Daten für den Import in den Planungsablauf |
 | `export.py` (0.1 Build 14) | Erzeugung der Word-Pläne und Excel-Tabellen |
 | `report.py` (0.3 Build 9) | Erstellung des Word-Statistik- und Belastungsreports |
@@ -71,10 +71,14 @@ python -m pip install PySide6 pandas ortools python-docx openpyxl
 
 ## Version und Änderungshistorie
 
-**Aktuelle Version: 1.2.10 (Build 64); Solver: 0.2 (Build 17)**
+**Aktuelle Version: 1.2.10 (Build 68); Solver: 0.2 (Build 19)**
 
 ### Version 1.2.10
 
+- Die Nachoptimierung prüft Fachblöcke in beide Richtungen und berücksichtigt die Tagesverteilung.
+- Nach der Raumvergabe prüft der Solver ausgewählte Tagespaare auf Verbesserungen.
+- Der Bedingungsdialog trennt harte und weiche Regeln optisch.
+- Einzelne Prüfungen lassen sich wieder per Drag-and-drop aus dem Parkplatz in den Plan ziehen.
 - „Min. Räume“ minimiert die täglich genutzte Raumzahl
 - Beisitzeränderungen an einzelnen Prüfungen verwenden denselben Dialog und Undo-Schritt wie Sammeländerungen.
 - Abweichende Höchstzahl an Prüfungstagen für ausgewählte Prüfer festlegen
