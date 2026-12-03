@@ -1,4 +1,4 @@
-Version = "0.2 (Build 21)"
+Version = "0.2 (Build 22)"
 
 import sys
 import pandas as pd
