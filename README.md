@@ -56,8 +56,8 @@ python -m pip install PySide6 pandas ortools python-docx openpyxl
 
 | Datei | Aufgabe |
 | --- | --- |
-| `KoPlaS.py` (1.2.10 Build 68) | Grafische Desktop-Anwendung, Datenverwaltung, interaktive Planung und Exportsteuerung |
-| `kolloPlaner.py` (0.2 Build 19) | Solver-Logik für die Zeit- und Raumplanung mit CP-SAT und MIP |
+| `KoPlaS.py` (1.2.10 Build 70) | Grafische Desktop-Anwendung, Datenverwaltung, interaktive Planung und Exportsteuerung |
+| `kolloPlaner.py` (0.2 Build 21) | Solver-Logik für die Zeit- und Raumplanung mit CP-SAT und MIP |
 | `import_asv.py` (0.1 Build 6) | Einlesen und Umformen von ASV-CSV-Daten für den Import in den Planungsablauf |
 | `export.py` (0.1 Build 14) | Erzeugung der Word-Pläne und Excel-Tabellen |
 | `report.py` (0.3 Build 9) | Erstellung des Word-Statistik- und Belastungsreports |
@@ -71,7 +71,7 @@ python -m pip install PySide6 pandas ortools python-docx openpyxl
 
 ## Version und Änderungshistorie
 
-**Aktuelle Version: 1.2.10 (Build 68); Solver: 0.2 (Build 19)**
+**Aktuelle Version 1.2.10 (Build 70) · Solver 0.2 (Build 21)**
 
 ### Version 1.2.10
 
@@ -81,8 +81,8 @@ python -m pip install PySide6 pandas ortools python-docx openpyxl
 - Einzelne Prüfungen lassen sich wieder per Drag-and-drop aus dem Parkplatz in den Plan ziehen.
 - „Min. Räume“ minimiert die täglich genutzte Raumzahl
 - Beisitzeränderungen an einzelnen Prüfungen verwenden denselben Dialog und Undo-Schritt wie Sammeländerungen.
-- Abweichende Höchstzahl an Prüfungstagen für ausgewählte Prüfer festlegen
-- Ausnahmezahl der Prüfungen pro Tag für ausgewählte Prüfer einstellbar
+- Im Bedingungsdialog lassen sich Obergrenzen für Prüfungen pro Tag und für Prüfungstage in beiden Wochen je Lehrkraft festlegen. Pro Zeile steht ein Eintrag wie `AB: 3` oder `AB:3`. Der Wert darf unter dem Standard liegen. Beide Rollen zählen gemeinsam.
+- Ein Blockbeginn in Slot 1 bleibt ohne gelbe Warnung, wenn Prüfer oder Beisitzer eine erhöhte Tagesgrenze hat und einhält. Der Solverbericht zeigt dieselben Startabweichungen wie die Liveprüfung.
 - Prüfungen desselben Raum-Tagesblocks per Umschalt markieren und gemeinsam ändern/verschieben.
 
 ### Version 1.2.9

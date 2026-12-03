@@ -1,4 +1,4 @@
-Version = "0.2 (Build 19)"
+Version = "0.2 (Build 21)"
 
 import sys
 import pandas as pd
@@ -60,15 +60,13 @@ class ConstraintsConfig:
     hard_no_exam_days_enabled: bool
     hard_max_days_per_teacher_enabled: bool
     hard_max_days_per_teacher_K: Optional[int]
-    teachers_allow_more_days: Set[str]
-    hard_max_days_per_teacher_exception_K: Optional[int]
+    max_days_by_teacher: Dict[str, int]
 
     soft_desired_gap_days_same_student: Optional[int]
     soft_minimize_rooms_used: bool
 
-    teachers_allow_5_per_day: Set[str]
+    max_per_day_by_teacher: Dict[str, int]
     default_max_per_day: int
-    exception_max_per_day: int
 
     soft_prefer_second_slot_start: bool
     weight_prefer_second_slot: int
@@ -202,6 +200,7 @@ class ColloquiumScheduler:
                          "suggestions": [], "wishes": [], "room_notes": []}
         # Die GUI zeigt den vollständigen Bericht im Ergebnisdialog.
         self.log_detailed_feedback = True
+        self.report_start_wishes = True
         self._diagnostic_allow_gaps = False
         self.unavailability = unavailability
         self.no_exam_days = no_exam_days
@@ -401,8 +400,8 @@ class ColloquiumScheduler:
                f"Abstand Schüler (Tage): {self.config.hard_min_gap_days_same_student},",
                f"Tage ohne Prüfungen: {self.config.hard_no_exam_days_enabled},",
                f"Max. Tage/Lehrer: {self.config.hard_max_days_per_teacher_enabled} (K={self.config.hard_max_days_per_teacher_K}; "
-               f"Ausnahmen={len(self.config.teachers_allow_more_days)} bis {self.config.hard_max_days_per_teacher_exception_K}),",
-               f"Max/Tag je Prüfer: {self.config.default_max_per_day} (Ausnahmen bis {self.config.exception_max_per_day}: {len(self.config.teachers_allow_5_per_day)})")
+               f"Ausnahmen={self.config.max_days_by_teacher}),",
+               f"Max/Tag je Lehrkraft: {self.config.default_max_per_day} (Ausnahmen={self.config.max_per_day_by_teacher})")
 
         # 1) Schüler pro Woche genau eine Prüfung (hart & exakt, unverändert)
         if self.config.hard_student_one_per_week:
@@ -532,12 +531,7 @@ class ColloquiumScheduler:
                     # Richtung x <= used ließ den Solver used immer auf 0 setzen.
                     self.model.AddMaxEquality(used, occupied)
                     day_used_vars.append(used)
-                person_Kmax = (
-                    self.config.hard_max_days_per_teacher_exception_K
-                    if person in self.config.teachers_allow_more_days
-                    and self.config.hard_max_days_per_teacher_exception_K is not None
-                    else Kmax
-                )
+                person_Kmax = self.config.max_days_by_teacher.get(person, Kmax)
                 self.model.Add(sum(day_used_vars) <= person_Kmax)
 
         # 7) Max. Prüfungen pro Prüfer/Tag (hart)
@@ -546,7 +540,7 @@ class ColloquiumScheduler:
         # (Prüfer + Beisitzer, sofern Beisitzer nicht ignoriert/leer). Dadurch zählt diese Regel
         # Einsätze in beiden Rollen in die Tagesobergrenze mit ein.
         for teacher, exs in exams_by_teacher.items():
-            max_per_day = self.config.exception_max_per_day if teacher in self.config.teachers_allow_5_per_day else self.config.default_max_per_day
+            max_per_day = self.config.max_per_day_by_teacher.get(teacher, self.config.default_max_per_day)
             for (w, d), day_slots in self.day_to_gslots.items():
                 self.model.Add(sum(self.x[(e.idx, g)] for e in exs for g in day_slots) <= max_per_day)
 
@@ -783,16 +777,11 @@ class ColloquiumScheduler:
                                 "Prüfer und Beisitzer. Weisen Sie unterschiedliche Lehrkräfte zu.")
         for person, exams in self._exams_by_teacher.items():
             days = set().union(*(domains[e.idx] for e in exams))
-            limit = self.config.exception_max_per_day if person in self.config.teachers_allow_5_per_day else self.config.default_max_per_day
+            limit = self.config.max_per_day_by_teacher.get(person, self.config.default_max_per_day)
             capacities = sorted((min(limit, len(self.day_to_gslots[day])) for day in days), reverse=True)
             max_days = len(days)
             if self.config.hard_max_days_per_teacher_enabled and self.config.hard_max_days_per_teacher_K is not None:
-                person_K = (
-                    self.config.hard_max_days_per_teacher_exception_K
-                    if person in self.config.teachers_allow_more_days
-                    and self.config.hard_max_days_per_teacher_exception_K is not None
-                    else self.config.hard_max_days_per_teacher_K
-                )
+                person_K = self.config.max_days_by_teacher.get(person, self.config.hard_max_days_per_teacher_K)
                 max_days = min(max_days, max(0, person_K))
                 capacities = capacities[:max(0, person_K)]
             possible = sum(capacities)
@@ -946,7 +935,7 @@ class ColloquiumScheduler:
                         if gap < desired:
                             wishes.append(f"Schülerabstand {student}, {first.fach}/{second.fach}: "
                                           f"{gap} statt gewünschter {desired} Tage.")
-        if self.config.soft_prefer_second_slot_start:
+        if self.config.soft_prefer_second_slot_start and self.report_start_wishes:
             for person, exams in self._exams_by_teacher.items():
                 starts = {}
                 for e in exams:
@@ -1333,25 +1322,25 @@ class ColloquiumScheduler:
                 model.Add(sum(z[(s, r, c)] for c in slot_clusters[s]) <= 1)
 
         if refine:
-            regular = self.config.default_max_per_day
-            exceptions = self.config.teachers_allow_5_per_day
-            exception_limit = max(regular, self.config.exception_max_per_day)
+            clusters_by_slot_and_limit = defaultdict(set)
+            for exam, slot in day_exams:
+                limit = self.config.max_per_day_by_teacher.get(exam.pruefer, self.config.default_max_per_day)
+                clusters_by_slot_and_limit[slot, limit].add(exam_to_cluster[exam.idx])
+            limits = sorted({limit for _, limit in clusters_by_slot_and_limit})
             for start in local_slots:
-                for limit in {regular, exception_limit}:
+                for limit in limits:
                     window = range(start, start + limit + 1)
                     if not all(slot in slot_clusters for slot in window):
                         continue
-                    regular_clusters = {
-                        exam_to_cluster[exam.idx] for exam, slot in day_exams
-                        if slot in window and exam.pruefer not in exceptions
-                    }
+                    limited_clusters = set().union(*(
+                        clusters_by_slot_and_limit.get((slot, limit), ()) for slot in window
+                    ))
+                    if not limited_clusters:
+                        continue
                     for r in range(R):
                         occupied = sum(z[slot, r, c] for slot in window for c in slot_clusters[slot])
-                        if limit == exception_limit:
-                            model.Add(occupied <= limit)
-                        else:
-                            for cluster in regular_clusters:
-                                model.Add(occupied + a[cluster][r] <= limit + 1)
+                        for cluster in limited_clusters:
+                            model.Add(occupied <= limit).OnlyEnforceIf(a[cluster][r])
 
         # Bei aktivem Wunsch zuerst die Zahl der Räume minimieren und die
         # Raumreihenfolge nur als Tie-Breaker verwenden.
@@ -1842,11 +1831,8 @@ class ColloquiumScheduler:
                             yield candidate, assignment
 
     def _refinement_block_fits(self, block):
-        length = len(block)
-        if length <= self.config.default_max_per_day:
-            return True
-        return (length <= self.config.exception_max_per_day
-                and all(exam.pruefer in self.config.teachers_allow_5_per_day for _, exam in block))
+        return all(len(block) <= self.config.max_per_day_by_teacher.get(exam.pruefer, self.config.default_max_per_day)
+                   for _, exam in block)
 
     def _refinement_soft_cost(self, slots, days):
         cost = max(0, DAY_WEIGHT_BALANCE) * sum(
@@ -2076,13 +2062,11 @@ def collect_constraints() -> Tuple[ConstraintsConfig, Dict[str, Set[Tuple[int, i
         hard_no_exam_days_enabled=hard_no_exam_days_enabled,
         hard_max_days_per_teacher_enabled=hard_max_days_per_teacher_enabled,
         hard_max_days_per_teacher_K=hard_max_days_per_teacher_K,
-        teachers_allow_more_days=set(),
-        hard_max_days_per_teacher_exception_K=hard_max_days_per_teacher_K,
+        max_days_by_teacher={},
         soft_desired_gap_days_same_student=soft_desired_gap_days_same_student,
         soft_minimize_rooms_used=soft_minimize_rooms_used,
-        teachers_allow_5_per_day=allow5,
+        max_per_day_by_teacher={teacher: 5 for teacher in allow5},
         default_max_per_day=default_max_per_day,
-        exception_max_per_day=5,
         soft_prefer_second_slot_start=soft_prefer_second_slot_start,
         weight_prefer_second_slot=weight_prefer_second_slot,
         ignore_empty_beisitzer=ignore_empty_beisitzer,
