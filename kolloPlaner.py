@@ -1,11 +1,11 @@
-Version = "0.2 (Build 22)"
+Version = "0.2 (Build 23)"
 
 import sys
 import pandas as pd
 from collections import Counter, defaultdict
 from itertools import combinations
 from typing import List, Dict, Tuple, Optional, Set
-from dataclasses import dataclass, replace
+from dataclasses import dataclass, field, replace
 import time
 from ortools.sat.python import cp_model
 
@@ -29,6 +29,16 @@ PERM_ADJACENCY_WEIGHT = 3
 
 def subject_core(course):
     return "".join(char for char in (course or "") if char.isalpha()).casefold()
+
+
+def subject_quota_overages(counts, quotas):
+    """Return excess exams by (week, day, slot, subject core)."""
+    overages = {}
+    for key, count in counts.items():
+        quota = quotas.get(key[-1])
+        if quota is not None and count > quota // 2:
+            overages[key] = count - quota // 2
+    return overages
 
 
 def exam_staff(examiner, assessor):
@@ -71,6 +81,7 @@ class ConstraintsConfig:
     soft_prefer_second_slot_start: bool
     weight_prefer_second_slot: int
     ignore_empty_beisitzer: bool
+    subject_quotas: Dict[str, int] = field(default_factory=dict)
 
 # --- Verbose / Diagnose ---
 VERBOSE = True
@@ -218,6 +229,7 @@ class ColloquiumScheduler:
                 self.x[(e.idx, gslot)] = self.model.NewBoolVar(f"x_e{e.idx}_g{gslot}")
 
         self.soft_terms = []
+        self._subject_quota_terms = defaultdict(list)
         self.teacher_day_used: Dict[Tuple[str, int, int], cp_model.IntVar] = {}
 
         # NEU: Caches für (Prüfer->Exams) und slotweise Summen/Bools je Tag, Wiederverwendung hart/weich
@@ -742,6 +754,22 @@ class ColloquiumScheduler:
                         self.soft_terms.append(sp)
                         self.soft_terms.append(sn)
 
+        if self.config.subject_quotas:
+            exams_by_subject = defaultdict(list)
+            for exam in self.exams:
+                subject = subject_core(exam.fach)
+                if subject in self.config.subject_quotas:
+                    exams_by_subject[subject].append(exam)
+            for subject, exams in exams_by_subject.items():
+                capacity = self.config.subject_quotas[subject] // 2
+                if len(exams) <= capacity:
+                    continue
+                for gslot in range(len(self.all_slots)):
+                    parallel = sum(self.x[exam.idx, gslot] for exam in exams)
+                    excess = self.model.NewIntVar(0, len(exams) - capacity, f"fachkontingent_{subject}_{gslot}")
+                    self.model.AddMaxEquality(excess, [0, parallel - capacity])
+                    self._subject_quota_terms[gslot].append(excess)
+
         added_terms = len(self.soft_terms) - before_terms
         vprint(f"[Constraints] Weiche Ziele ergänzt (+{added_terms}).")
 
@@ -966,7 +994,12 @@ class ColloquiumScheduler:
     def solve(self, time_limit_sec: Optional[int] = 60):
         vprint("Solver gestartet")
         self._refinement_time_budget = REFINEMENT_BUDGET_SHARE * (time_limit_sec or 60)
-        if self.soft_terms:
+        quota_terms = [term for terms in self._subject_quota_terms.values() for term in terms]
+        quota_scale = len(self.exams) + 1 if quota_terms else 1
+        if quota_terms:
+            # Pro Lösung kann höchstens jede Prüfung einmal zum Überschuss beitragen.
+            self.model.Minimize(quota_scale * sum(self.soft_terms) + sum(quota_terms))
+        elif self.soft_terms:
             self.model.Minimize(sum(self.soft_terms))
 
         solver = cp_model.CpSolver()
@@ -985,8 +1018,6 @@ class ColloquiumScheduler:
                 self.outer = outer
                 import time
                 self.start = time.time()
-                self.last_report = self.start
-                self.best_obj = None
                 self.solution_count = 0
                 self.min_report_interval = 20.0
                 self.min_improvement = 1000
@@ -1001,7 +1032,7 @@ class ColloquiumScheduler:
 
                 curr_obj = None
                 try:
-                    curr_obj = int(self.ObjectiveValue()) if self.ObjectiveValue() is not None else None
+                    curr_obj = int(self.ObjectiveValue()) // quota_scale if self.ObjectiveValue() is not None else None
                 except Exception:
                     curr_obj = None
 
@@ -1011,28 +1042,12 @@ class ColloquiumScheduler:
                     if self.last_logged_obj is None or (self.last_logged_obj - curr_obj) >= self.min_improvement:
                         allow_improve = True
 
-                if VERBOSE and (allow_time or allow_improve):
+                if VERBOSE and (self.outer.config.subject_quotas or allow_time or allow_improve):
+                    quota_excess = sum(self.Value(term) for term in quota_terms)
                     days_used, days_total, day_dev, gap_issues, start_issues, rooms_used = self._compute_live_indicators()
-                    # Initialisiere den Basis-Objektivwert einmalig (erster gültiger curr_obj)
-                    if getattr(self, "base_obj", None) is None and curr_obj is not None:
-                        self.base_obj = curr_obj
- 
-                    # Qualität berechnen
-                    if curr_obj is not None and getattr(self, "base_obj", None) is not None:
-                        base_obj = self.base_obj
-                        if base_obj <= 0:
-                            # Sonderfall: absolute Differenz verwenden
-                            qual_str = f"{abs(base_obj - curr_obj):.1f}"
-                        else:
-                            qual_pct = (base_obj - curr_obj) / base_obj * 100.0
-                            # Negative Prozentwerte vermeiden (falls curr_obj schlechter als base_obj ist)
-                            qual_pct = max(0.0, qual_pct)
-                            qual_str = f"{qual_pct:.1f}%"
-                    else:
-                       qual_str = "n/a"
                     day_dev_str = "" if day_dev is None else str(int(day_dev))
                     vprint(
-                        f"Laufzeit {elapsed:.0f}s | {self.solution_count} Lösungen | Qualität {qual_str} | "
+                        f"Laufzeit {elapsed:.0f}s | {self.solution_count} Lösungen | Fachkontingent: {quota_excess} | "
                         f"Tage: {days_used}/{days_total} belegt | "
                         f"Tagesverteilung: Abw. {day_dev_str} | Abstand(Std): {gap_issues} | "
                         f"Startwunsch: {start_issues} | genutzte Räume: {rooms_used}"
@@ -1597,8 +1612,13 @@ class ColloquiumScheduler:
                         run.append((slot, exam))
                     joins += count_run(run)
             soft_cost = self._refinement_soft_cost(slots, days)
+            quota_excess = 0
+            if self.config.subject_quotas:
+                counts = Counter((*day, slot, subject_core(exam.fach))
+                                 for day, exams in days.items() for exam, slot in exams)
+                quota_excess = sum(subject_quota_overages(counts, self.config.subject_quotas).values())
             return (sum(by_person.values()), -joins, max(room_counts, default=0),
-                    sum(room_counts), soft_cost, start_cost), by_person, interleaved
+                    sum(room_counts), soft_cost, start_cost, quota_excess), by_person, interleaved
 
         best, person_days, interleaved = score(slots_by_exam, events(slots_by_exam), room_by_exam)
         initial = best
@@ -1626,7 +1646,7 @@ class ColloquiumScheduler:
                 result = improvement(slots, rooms)
                 if result:
                     value = result[0][1]
-                    if start_only and (value[-1] >= best[-1] or value[:-1] > best[:-1]):
+                    if start_only and (value[-2] >= best[-2] or value[:-2] > best[:-2]):
                         continue
                     ranked.append((result, slots, rooms))
             for result, slots, rooms in sorted(ranked, key=lambda entry: entry[0][0]):
@@ -1742,8 +1762,12 @@ class ColloquiumScheduler:
                         day_deviations.append(deviation)
             # Mit zwei Tagen und konstanter Prüfungszahl schwankt die Summe um höchstens 2 * len(movable).
             balance_weight = 2 * len(movable) + 1 if day_deviations else 1
-            model.Minimize((((room_count + 1) * room_weight * higher_goals + room_proxy)
-                            * balance_weight + sum(day_deviations)) * (start_bound + 1) + sum(start_costs))
+            objective = (((room_count + 1) * room_weight * higher_goals + room_proxy)
+                         * balance_weight + sum(day_deviations)) * (start_bound + 1) + sum(start_costs)
+            quota_terms = [term for gslot in search_slots for term in self._subject_quota_terms.get(gslot, ())]
+            if quota_terms:
+                objective = (len(movable) + 1) * objective + sum(quota_terms)
+            model.Minimize(objective)
             solver = cp_model.CpSolver()
             solver.parameters.num_search_workers = 1
             remaining = pair_deadline - time.monotonic()
@@ -1914,6 +1938,18 @@ class ColloquiumScheduler:
                     "Raum": e_to_room.get(e.idx)
                 })
         parked = [row for row in schedule if not row.get("Raum")]
+        overages = {}
+        if self.config.subject_quotas:
+            counts = Counter((row["Woche"], DAYS.index(row["Tag"]), row["SlotIndex"], subject_core(row["Fach"]))
+                             for row in schedule if row.get("Raum"))
+            overages = subject_quota_overages(counts, self.config.subject_quotas)
+            self.feedback["subject_quota_excess"] = sum(overages.values())
+            for (week, day, slot, subject), excess in sorted(overages.items()):
+                capacity = self.config.subject_quotas[subject] // 2
+                self.feedback["wishes"].append(
+                    f"Fachkontingent {subject}, {DAYS[day]}{week}, Slot {slot + 1}: "
+                    f"{capacity + excess} parallele Prüfungen bei höchstens {capacity}."
+                )
         if parked:
             self.feedback["room_notes"].append(
                 f"{len(parked)} Prüfungen ohne Raum, im Parkplatz: "
@@ -1929,7 +1965,7 @@ class ColloquiumScheduler:
             if gaps:
                 self.feedback["room_notes"].append(f"Raum {room}, {day}{week}: {gaps} unbelegte Slots "
                                                    "zwischen Prüfungen.")
-        if self.log_detailed_feedback and self.feedback["room_notes"]:
+        if self.log_detailed_feedback and (self.feedback["room_notes"] or overages):
             vprint(format_feedback(self.feedback))
         return schedule
 

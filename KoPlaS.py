@@ -1,4 +1,4 @@
-Version = "1.2.10 (Build 71)"
+Version = "1.2.10 (Build 72)"
 
 import sys
 import os
@@ -45,6 +45,11 @@ WEEKS = [1, 2]
 
 
 PREFERRED_SLOT_WARNING = "Start nicht im 2. Slot"
+SUBJECT_QUOTA_WARNING = "Fachkontingent überschritten"
+
+
+def has_subject_quota_warning(reasons):
+    return any(reason.startswith(SUBJECT_QUOTA_WARNING) for reason in reasons)
 
 
 def starts_outside_preferred_slot(slot, exam, previous_subject, constraints, daily_counts):
@@ -300,6 +305,7 @@ class ConstraintsSettings:
     # Soft
     soft_desired_gap_days_same_student: Optional[int] = None
     soft_minimize_rooms_used: bool = False
+    subject_quotas: Dict[str, int] = field(default_factory=dict)
     max_per_day_by_teacher: Dict[str, int] = field(default_factory=dict)
     default_max_per_day: int = 4
     soft_prefer_second_slot_start: bool = False
@@ -1587,6 +1593,7 @@ class DataController(QObject):
             max_days_by_teacher=c.max_days_by_teacher.copy(),
             soft_desired_gap_days_same_student=c.soft_desired_gap_days_same_student,
             soft_minimize_rooms_used=c.soft_minimize_rooms_used,
+            subject_quotas=c.subject_quotas.copy(),
             max_per_day_by_teacher=c.max_per_day_by_teacher.copy(),
             default_max_per_day=c.default_max_per_day,
             soft_prefer_second_slot_start=c.soft_prefer_second_slot_start,
@@ -1660,6 +1667,7 @@ class DataController(QObject):
         # Map (w,d,s) -> Liste ExamIdx im Slot (über Räume hinweg, zur Ressourcenkollision)
         slot_map: Dict[Tuple[int,int,int], List[int]] = {}
         subject_by_cell = {}
+        quota_groups = defaultdict(list)
         for it in planned:
             w = int(it.Woche); d = DAY_INDEX.get(it.Tag, None); s = int(it.SlotIndex)
             if d is None:
@@ -1667,7 +1675,10 @@ class DataController(QObject):
             slot_map.setdefault((w,d,s), []).append(it.ExamIdx)
             exam = exam_by_idx.get(it.ExamIdx)
             if exam is not None:
-                subject_by_cell[w, d, s, it.Raum] = K.subject_core(exam.Fach)
+                subject = K.subject_core(exam.Fach)
+                subject_by_cell[w, d, s, it.Raum] = subject
+                if subject in c.subject_quotas:
+                    quota_groups[w, d, s, subject].append(it.ExamIdx)
 
         ignore_empty_beis = bool(getattr(c, "ignore_empty_beisitzer", True))
 
@@ -1680,6 +1691,13 @@ class DataController(QObject):
                 cur_level = level
             msgs = msgs + [msg]
             cmap[idx] = (cur_level, msgs)
+
+        quota_counts = {key: len(ids) for key, ids in quota_groups.items()}
+        for key in K.subject_quota_overages(quota_counts, c.subject_quotas):
+            subject = key[-1]
+            capacity = c.subject_quotas[subject] // 2
+            for idx in quota_groups[key]:
+                mark(idx, "soft", f"{SUBJECT_QUOTA_WARNING} ({subject}: {quota_counts[key]} statt höchstens {capacity})")
 
         subjects_by_room = defaultdict(set)
         rooms_by_person = defaultdict(set)
@@ -2240,7 +2258,7 @@ class RightModel(QAbstractTableModel):
                         return COLOR_HARD_FORBIDDEN
                     if level == "soft":
                         # Sonderfall: Start-im-2.-Slot als hellgelb hervorheben
-                        if PREFERRED_SLOT_WARNING in msgs:
+                        if PREFERRED_SLOT_WARNING in msgs and not has_subject_quota_warning(msgs):
                             return COLOR_SOFT_SECOND_SLOT
                     return COLOR_SOFT_WARN
                 # Keine Konfliktfarbe aktiv: ggf. faire Tagesverteilung einfärben
@@ -2281,7 +2299,7 @@ class RightModel(QAbstractTableModel):
                     return COLOR_HARD_FORBIDDEN
                 elif soft_reasons:
                     # Hover-Farbgebung: gelb bei Start-im-2.-Slot, sonst orange
-                    if PREFERRED_SLOT_WARNING in soft_reasons:
+                    if PREFERRED_SLOT_WARNING in soft_reasons and not has_subject_quota_warning(soft_reasons):
                         return COLOR_SOFT_SECOND_SLOT
                     return COLOR_SOFT_WARN
                 else:
@@ -2468,11 +2486,16 @@ class RightModel(QAbstractTableModel):
         moved_ids = {moving_id for moving_id, _ in placements}
         target_day = (to_w, DAYS[to_d])
         daily_counts = defaultdict(int)
-        for moving_id, _ in placements:
+        quota_counts = defaultdict(int)
+        for moving_id, slot in placements:
             moving_exam = self._exam_by_idx(moving_id)
             if moving_exam is not None:
                 for person in K.exam_staff(moving_exam.Pruefer, moving_exam.Beisitzer):
                     daily_counts[person] += 1
+                if c.subject_quotas:
+                    subject = K.subject_core(moving_exam.Fach)
+                    if subject in c.subject_quotas:
+                        quota_counts[to_w, to_d, slot, subject] += 1
         days_by_person = {person: {target_day} for person in daily_counts}
         check_day_limit = c.hard_max_days_per_teacher_enabled and c.hard_max_days_per_teacher_K is not None
         for it in self.dc.schedule:
@@ -2484,12 +2507,19 @@ class RightModel(QAbstractTableModel):
             other = self._exam_by_idx(it.ExamIdx)
             if other is None:
                 continue
+            if quota_counts and day == target_day:
+                key = (to_w, to_d, int(it.SlotIndex), K.subject_core(other.Fach))
+                if key in quota_counts:
+                    quota_counts[key] += 1
             for person in K.exam_staff(other.Pruefer, other.Beisitzer).intersection(days_by_person):
                 days_by_person[person].add(day)
                 if day == target_day:
                     daily_counts[person] += 1
 
-        soft = []
+        soft = [
+            f"{SUBJECT_QUOTA_WARNING} ({subject}, Slot {slot + 1})"
+            for _, _, slot, subject in sorted(K.subject_quota_overages(quota_counts, c.subject_quotas))
+        ]
         for person in sorted(daily_counts):
             if check_day_limit:
                 limit = c.max_days_by_teacher.get(person, c.hard_max_days_per_teacher_K)
@@ -4129,12 +4159,13 @@ class MainWindow(QMainWindow):
         live_issues = []
         for item in self.dc.schedule:
             level, reasons = self.dc.conflict_map.get(item.ExamIdx, (None, []))
-            if level == "soft" and PREFERRED_SLOT_WARNING in reasons:
+            if level == "soft" and PREFERRED_SLOT_WARNING in reasons and not has_subject_quota_warning(reasons):
                 report.setdefault("wishes", []).append(
                     f"Startwunsch: Prüfung #{item.ExamIdx}, {item.Tag}{item.Woche}, Raum {item.Raum}: "
                     f"Beginn in Slot {item.SlotIndex + 1} statt Slot 2."
                 )
-            other_reasons = [reason for reason in reasons if reason != PREFERRED_SLOT_WARNING]
+            other_reasons = [reason for reason in reasons
+                             if reason != PREFERRED_SLOT_WARNING and not reason.startswith(SUBJECT_QUOTA_WARNING)]
             if level in ("hard", "soft") and other_reasons:
                 live_issues.append(f"Prüfung #{item.ExamIdx}: {'harte Regel' if level == 'hard' else 'Wunsch'}: "
                                    + "; ".join(other_reasons))
@@ -4162,8 +4193,11 @@ class MainWindow(QMainWindow):
         if status in (K.cp_model.OPTIMAL, K.cp_model.FEASIBLE):
             hints = report.get("findings", []) + report.get("room_notes", [])
             wishes = report.get("wishes", [])
+            quota_excess = report.get("subject_quota_excess", 0)
+            quota_notice = f"Fachkontingent: {quota_excess} Prüfungen über der Parallelitätsgrenze.\n" if quota_excess else ""
             box.setInformativeText(f"{len(wishes)} Hinweise zu Wünschen; "
                                    f"{len(hints)} Hinweise zu Modellgrenzen/Raumplan.\n"
+                                   f"{quota_notice}"
                                    "Die Meldungen finden Sie unter Details.")
         else:
             findings = report.get("findings", [])
@@ -5119,6 +5153,8 @@ class ConstraintsDialog(QDialog):
         hl4 = QHBoxLayout(); hl4.addWidget(self.cb_soft_gap); hl4.addWidget(QLabel("gewünschter Abstand in Tagen:")); hl4.addWidget(self.spin_soft_gap)
         form.addRow("Abstand gleicher Schüler (weich)", hl4)
         form.addRow("Min. Räume (weich)", self.cb_min_rooms)
+        self.edit_subject_quotas = self._limit_editor(c.subject_quotas, "Ein Fachkern pro Zeile, z. B.\npug: 4")
+        form.addRow("Fachkontingente (Fachkern: Zahl)", self.edit_subject_quotas)
         hl5 = QHBoxLayout(); hl5.addWidget(self.cb_pref_second); hl5.addWidget(QLabel("Gewicht:")); hl5.addWidget(self.spin_pref_weight)
         form.addRow("Start im 2. Slot (weich)", hl5)
         form.addRow("Strafe 2. Slot", self.spin_second)
@@ -5141,27 +5177,33 @@ class ConstraintsDialog(QDialog):
         QTimer.singleShot(0, getattr(self.parent(), "_init_splitter_sizes", lambda: None))
 
     @staticmethod
-    def _limit_editor(limits: Dict[str, int]) -> QPlainTextEdit:
+    def _limit_editor(limits: Dict[str, int], placeholder="Ein Kürzel pro Zeile, z. B.\nAB: 3\nCD: 5") -> QPlainTextEdit:
         editor = QPlainTextEdit()
-        editor.setPlaceholderText("Ein Kürzel pro Zeile, z. B.\nAB: 3\nCD: 5")
+        editor.setPlaceholderText(placeholder)
         editor.setPlainText("\n".join(f"{code}: {value}" for code, value in limits.items()))
         editor.setFixedHeight(editor.fontMetrics().lineSpacing() * 4 + 12)
         return editor
 
     @staticmethod
-    def _parse_limits(editor: QPlainTextEdit, label: str, maximum: int) -> Dict[str, int]:
+    def _parse_limits(editor: QPlainTextEdit, label: str, maximum: Optional[int] = None, *,
+                      subject_keys: bool = False) -> Dict[str, int]:
         limits = {}
+        key_label = "Fachkern" if subject_keys else "Kürzel"
         for line_number, line in enumerate(editor.toPlainText().splitlines(), 1):
             if not line.strip():
                 continue
             match = re.fullmatch(r"\s*([^:\s,]+)\s*:\s*([0-9]+)\s*", line)
             if match is None:
-                raise ValueError(f"{label}, Zeile {line_number}: Erwartet wird „Kürzel: Zahl“.")
+                raise ValueError(f"{label}, Zeile {line_number}: Erwartet wird „{key_label}: Zahl“.")
             code, number = match.groups()
+            if subject_keys:
+                if not code.isalpha():
+                    raise ValueError(f"{label}, Zeile {line_number}: Der Fachkern darf nur Buchstaben enthalten.")
+                code = K.subject_core(code)
             if code in limits:
-                raise ValueError(f"{label}, Zeile {line_number}: Das Kürzel {code} ist doppelt eingetragen.")
+                raise ValueError(f"{label}, Zeile {line_number}: {key_label} {code} ist doppelt eingetragen.")
             value = int(number)
-            if value > maximum:
+            if maximum is not None and value > maximum:
                 raise ValueError(f"{label}, Zeile {line_number}: Erlaubt sind Werte von 0 bis {maximum}.")
             limits[code] = value
         return limits
@@ -5203,6 +5245,7 @@ class ConstraintsDialog(QDialog):
 
         c.soft_desired_gap_days_same_student = int(self.spin_soft_gap.value()) if self.cb_soft_gap.isChecked() else None
         c.soft_minimize_rooms_used = self.cb_min_rooms.isChecked()
+        c.subject_quotas = self._parse_limits(self.edit_subject_quotas, "Fachkontingente", subject_keys=True)
         c.max_per_day_by_teacher = self._parse_limits(
             self.edit_max_per_day, "Individuelle Prüfungen/Tag", self.max_slots
         )
