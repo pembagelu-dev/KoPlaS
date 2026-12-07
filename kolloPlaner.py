@@ -1,4 +1,4 @@
-Version = "0.2 (Build 23)"
+Version = "0.2 (Build 24)"
 
 import sys
 import pandas as pd
@@ -1797,6 +1797,19 @@ class ColloquiumScheduler:
                 self._refinement_room_moves(slots_by_exam, room_by_exam, merge=False), deadline, start_only=True
             ):
                 pass
+
+        # Ganze Tagesbelegungen auf die vorderen Räume der Liste verschieben.
+        # Die eindeutige Umbenennung erhält alle Raumgruppen und Slotbelegungen.
+        room_order = list(dict.fromkeys(self.params.rooms))
+        for day_exams in events(slots_by_exam).values():
+            used = {room_by_exam.get(exam.idx) for exam, _ in day_exams}
+            ordered_used = [room for room in room_order if room in used]
+            room_mapping = dict(zip(ordered_used, room_order))
+            for exam, _ in day_exams:
+                room = room_by_exam.get(exam.idx)
+                if room in room_mapping:
+                    room_by_exam[exam.idx] = room_mapping[room]
+
         vprint(f"Nachoptimierung (Einsatztage, Fachanschlüsse, maximale Räume pro Tag, Raumtage): "
                f"{(initial[0], -initial[1], *initial[2:4])} → {(best[0], -best[1], *best[2:4])}.")
         return slots_by_exam, room_by_exam
