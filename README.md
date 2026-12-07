@@ -56,7 +56,7 @@ python -m pip install PySide6 pandas ortools python-docx openpyxl
 
 | Datei | Aufgabe |
 | --- | --- |
-| `KoPlaS.py` (1.2.10 Build 72) | Grafische Desktop-Anwendung, Datenverwaltung, interaktive Planung und Exportsteuerung |
+| `KoPlaS.py` (1.2.10 Build 74) | Grafische Desktop-Anwendung, Datenverwaltung, interaktive Planung und Exportsteuerung |
 | `kolloPlaner.py` (0.2 Build 23) | Solver-Logik für die Zeit- und Raumplanung mit CP-SAT und MIP |
 | `import_asv.py` (0.1 Build 6) | Einlesen und Umformen von ASV-CSV-Daten für den Import in den Planungsablauf |
 | `export.py` (0.1 Build 14) | Erzeugung der Word-Pläne und Excel-Tabellen |
@@ -71,10 +71,12 @@ python -m pip install PySide6 pandas ortools python-docx openpyxl
 
 ## Version und Änderungshistorie
 
-**Aktuelle Version 1.2.10 (Build 72) · Solver 0.2 (Build 23)**
+**Aktuelle Version 1.2.10 (Build 74) · Solver 0.2 (Build 23)**
 
 ### Version 1.2.10
 
+- Änderungen der Zeitstruktur sind per Undo und Redo möglich. Belegte Slots können nicht entfernt werden.
+- Planwechsel, CSV-Import und eine neue Zuteilung setzen Undo und Redo zurück.
 - Unter „Weiche Regeln“ erlaubt bis zu N parallele Prüfungen pro Slot.
 - Die Nachoptimierung prüft Fachblöcke in beide Richtungen und berücksichtigt die Tagesverteilung. Konsistente Slot 2 Präferenz
 - Nach der Raumvergabe prüft der Solver ausgewählte Tagespaare auf Verbesserungen.

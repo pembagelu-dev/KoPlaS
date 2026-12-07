@@ -1,4 +1,4 @@
-Version = "1.2.10 (Build 72)"
+Version = "1.2.10 (Build 74)"
 
 import sys
 import os
@@ -8,7 +8,7 @@ import threading
 import time
 from collections import defaultdict
 from concurrent.futures import ThreadPoolExecutor
-from dataclasses import dataclass, field, asdict
+from dataclasses import dataclass, field, asdict, replace
 from typing import List, Dict, Tuple, Optional, Set, Any
 from datetime import datetime, timedelta
 
@@ -364,6 +364,16 @@ class Teacher:
 # -------------------------
 # Undo/Redo - Commands (minimal-differentiell)
 # -------------------------
+class InvalidPlanChange(ValueError):
+    """Eine Prüfungszuordnung würde durch die Änderung ungültig."""
+
+
+def check_rooms_removed(dc: "DataController", rooms_new: List[str]):
+    removed = set(dc.settings.rooms or []) - set(rooms_new) - {"", None}
+    if any(item.Raum in removed for item in dc.schedule):
+        raise InvalidPlanChange("Ein Raum, der entfernt würde, ist noch mit Prüfungen belegt.")
+
+
 class BaseCommand:
     def apply(self, dc: "DataController"):
         raise NotImplementedError
@@ -384,6 +394,8 @@ class ChangeRoomCommand(BaseCommand):
     def _apply(self, dc: "DataController", src: str, dst: str):
         # settings.rooms ersetzen
         rooms = list(dc.settings.rooms or [])
+        if src not in rooms or dst in rooms or any(it.Raum == dst for it in dc.schedule):
+            raise InvalidPlanChange("Die Raumumbenennung kann mit der aktuellen Raumbelegung nicht ausgeführt werden.")
         dc.settings.rooms = [dst if r == src else r for r in rooms]
         # schedule anpassen
         for it in dc.schedule or []:
@@ -427,6 +439,7 @@ class AddRoomCommand(BaseCommand):
         rooms = list(dc.settings.rooms or [])
         if self.room_name in rooms:
             rooms.remove(self.room_name)
+            check_rooms_removed(dc, rooms)
             dc.settings.rooms = rooms
             dc.dataChanged.emit()
             dc.uiRefreshRequested.emit()
@@ -447,6 +460,7 @@ class DeleteRoomCommand(BaseCommand):
         rooms = list(dc.settings.rooms or [])
         if self.room_name in rooms:
             rooms.remove(self.room_name)
+            check_rooms_removed(dc, rooms)
             dc.settings.rooms = rooms
             dc.dataChanged.emit()
             dc.uiRefreshRequested.emit()
@@ -471,6 +485,7 @@ class RoomsListChangeCommand(BaseCommand):
         self.before_rooms = list(before_rooms or [])
         self.after_rooms = list(after_rooms or [])
     def _apply_list(self, dc: "DataController", rooms_new: List[str]):
+        check_rooms_removed(dc, rooms_new)
         dc.settings.rooms = list(rooms_new or [])
         try:
             dc.evaluate_conflicts()
@@ -485,6 +500,38 @@ class RoomsListChangeCommand(BaseCommand):
         self._apply_list(dc, self.before_rooms)
     def label(self) -> str:
         return "Raumliste geändert"
+
+class TimeSettingsChangeCommand(BaseCommand):
+    def __init__(self, before: TimeSettings, after: TimeSettings):
+        self.before = replace(before)
+        self.after = replace(after)
+
+    def _apply_time(self, dc: "DataController", time_settings: TimeSettings):
+        if time_settings.n_slots < dc.settings.time.n_slots:
+            occupied = sorted({
+                f"{it.Tag}{it.Woche}: Slot {it.SlotIndex + 1}, Raum {it.Raum}"
+                for it in dc.schedule
+                if it.Raum and it.SlotIndex is not None and it.SlotIndex >= time_settings.n_slots
+            })
+            if occupied:
+                raise InvalidPlanChange(
+                    "Die folgenden Slots sind noch mit Prüfungen belegt:\n\n"
+                    + "\n".join(occupied)
+                    + "\n\nBitte verschieben Sie diese Prüfungen oder parken Sie sie, "
+                      "bevor Sie die Slotzahl verringern."
+                )
+        dc.settings.time = replace(time_settings)
+        for item in dc.schedule:
+            dc.recompute_item_time(item)
+
+    def apply(self, dc: "DataController"):
+        self._apply_time(dc, self.after)
+
+    def revert(self, dc: "DataController"):
+        self._apply_time(dc, self.before)
+
+    def label(self) -> str:
+        return "Zeitstruktur geändert"
 
 class EditTeacherFieldCommand(BaseCommand):
     """
@@ -538,6 +585,7 @@ class MoveExamCommand(BaseCommand):
         self.after = after
         
     def _apply_state(self, dc: "DataController", state: Dict[str, Any]):
+        dc.check_move_targets({self.exam_idx: state})
         for it in dc.schedule:
             if it.ExamIdx == self.exam_idx:
                 it.Woche = state.get("Woche")
@@ -563,6 +611,7 @@ class MoveExamsCommand(BaseCommand):
         self.after = after
 
     def _apply_states(self, dc: "DataController", states: Dict[int, Dict[str, Any]]):
+        dc.check_move_targets(states)
         state_by_id = {item.ExamIdx: item for item in dc.schedule}
         for exam_idx, state in states.items():
             item = state_by_id.get(exam_idx)
@@ -851,7 +900,7 @@ class DataController(QObject):
         if emit:
             self.dataChanged.emit()
 
-    def _calculate_teacher_burdens(self, teachers: List[Teacher]):
+    def _calculate_teacher_burdens(self, teachers: List[Teacher], settings: Optional[AppSettings] = None):
         """
         Berechnet Belastungswerte für die übergebene Lehrkräfteliste.
         Interne Konvertierung:
@@ -866,6 +915,7 @@ class DataController(QObject):
                 return int(s)
             except Exception:
                 return 0
+        settings = self.settings if settings is None else settings
         for t in teachers or []:
             ws_i  = to_int_safe(t.WS)
             s_i   = to_int_safe(t.S)
@@ -873,11 +923,11 @@ class DataController(QObject):
             k_i   = to_int_safe(t.K)
             k2_i  = to_int_safe(getattr(t, "K2", ""))
             numerator = (
-                self.settings.workload_korrektur_min * s_i
-                + self.settings.workload_korrektur_min * self.settings.workload_faktor_nachkorrektur * s2_i
-                + self.settings.workload_kolloq_pruefer_min * k_i
-                + self.settings.workload_kolloq_pruefer_min * self.settings.workload_faktor_beisitzer * k2_i
-                - self.settings.workload_unterricht_aufwand_min * ws_i
+                settings.workload_korrektur_min * s_i
+                + settings.workload_korrektur_min * settings.workload_faktor_nachkorrektur * s2_i
+                + settings.workload_kolloq_pruefer_min * k_i
+                + settings.workload_kolloq_pruefer_min * settings.workload_faktor_beisitzer * k2_i
+                - settings.workload_unterricht_aufwand_min * ws_i
             )
             belastung_val = float(numerator)
             # Als String mit 2 Nachkommastellen speichern
@@ -897,11 +947,15 @@ class DataController(QObject):
         exams: List[Exam],
         roster: Dict[str, str],
         courses: Dict[str, Dict[str, str]],
+        *,
+        previous_teachers: Optional[List[Teacher]] = None,
+        settings: Optional[AppSettings] = None,
     ) -> List[Teacher]:
         """Baut den verbundenen Lehrkräftebestand samt prüfungsbezogenen Werten auf."""
+        previous_teachers = self.teachers if previous_teachers is None else previous_teachers
         previous = {
             (t.Lehrkraft or "").strip(): t
-            for t in (self.teachers or [])
+            for t in previous_teachers
             if (t.Lehrkraft or "").strip()
         }
         exam_codes = {
@@ -932,7 +986,7 @@ class DataController(QObject):
                 K2=str(k2_count) if k2_count else "",
                 Belastung="",
             ))
-        self._calculate_teacher_burdens(teachers)
+        self._calculate_teacher_burdens(teachers, settings)
         return teachers
 
     def commit_import(
@@ -964,12 +1018,10 @@ class DataController(QObject):
         self.conflict_map.clear()
         self.fair_day_map.clear()
         self.clear_highlight()
-        self.undo_stack.clear()
-        self.redo_stack.clear()
         self._rebuild_teacher_index()
         self._dirty = True
+        self.clear_history()
         self.dataChanged.emit()
-        self.actionStateChanged.emit()
         self.uiRefreshRequested.emit()
 
     def stale_teacher_constraint_codes(self) -> Set[str]:
@@ -1030,6 +1082,31 @@ class DataController(QObject):
     # -------------------------
     # Undo/Redo API
     # -------------------------
+    def check_move_targets(self, states: Dict[int, Dict[str, Any]]):
+        if not states.keys() <= {item.ExamIdx for item in self.schedule}:
+            raise InvalidPlanChange("Eine betroffene Prüfung fehlt im aktuellen Plan.")
+        occupied = {
+            (item.Woche, item.Tag, item.SlotIndex, item.Raum)
+            for item in self.schedule if item.ExamIdx not in states and item.Raum
+        }
+        for state in states.values():
+            room = state.get("Raum")
+            week, day, slot = (state.get(key) for key in ("Woche", "Tag", "SlotIndex"))
+            if not room and (week, day, slot) == (None, None, None):
+                continue  # Parkplatz
+            if (not room or room not in self.settings.rooms or week not in WEEKS or day not in DAYS
+                    or not isinstance(slot, int) or not 0 <= slot < self.settings.time.n_slots):
+                raise InvalidPlanChange("Ein Zielraum oder Zielslot existiert im aktuellen Plan nicht.")
+            target = (week, day, slot, room)
+            if target in occupied:
+                raise InvalidPlanChange("Ein Zielslot ist im Zielraum bereits belegt.")
+            occupied.add(target)
+
+    def clear_history(self):
+        self.undo_stack.clear()
+        self.redo_stack.clear()
+        self.actionStateChanged.emit()
+
     def push_command(self, cmd: BaseCommand):
         # Neue Aktion pushen, Redo leeren
         self.redo_stack.clear()
@@ -1052,8 +1129,9 @@ class DataController(QObject):
     def undo(self) -> Optional[str]:
         if not self.undo_stack:
             return None
-        cmd = self.undo_stack.pop()
+        cmd = self.undo_stack[-1]
         cmd.revert(self)
+        self.undo_stack.pop()
         self.redo_stack.append(cmd)
         self.actionStateChanged.emit()  # neu
         return f"Rückgängig: {cmd.label()}"
@@ -1061,8 +1139,9 @@ class DataController(QObject):
     def redo(self) -> Optional[str]:
         if not self.redo_stack:
             return None
-        cmd = self.redo_stack.pop()
+        cmd = self.redo_stack[-1]
         cmd.apply(self)
+        self.redo_stack.pop()
         self.undo_stack.append(cmd)
         self.actionStateChanged.emit()  # neu
         return f"Wiederholen: {cmd.label()}"
@@ -1111,12 +1190,7 @@ class DataController(QObject):
 
     def from_dict(self, obj: Dict[str, Any]):
         # Robust gegen alte Pläne ohne NTA
-        ex_list = []
-        for x in obj.get("exams", []):
-            if "NTA" not in x:
-                x["NTA"] = 0
-            ex_list.append(Exam(**x))
-        self.exams = ex_list
+        exams = [Exam(**x) for x in obj.get("exams", [])]
         s = obj.get("settings", {})
         t = s.get("time", {})
         c = dict(s.get("constraints", {}) or {})
@@ -1147,7 +1221,7 @@ class DataController(QObject):
             cs = ConstraintsSettings(**c)
         except Exception:
             cs = ConstraintsSettings()
-        self.settings = AppSettings(
+        settings = AppSettings(
             rooms=s.get("rooms", [""]),
             prepare_room=prepare_room_val,
             time=ts,
@@ -1168,7 +1242,7 @@ class DataController(QObject):
                 # optionaler Fallback für sehr alte Dateien (falls es je top-level war)
                 val = obj.get("students_note_text", None)
             if val is not None:
-                self.settings.students_note_text = val or ""
+                settings.students_note_text = val or ""
         except Exception:
             pass
         
@@ -1181,17 +1255,12 @@ class DataController(QObject):
                 x = dict(x)  # kopieren, um Original nicht zu verändern
                 x.pop("Uhrzeit", None)
             cleaned_sched.append(ScheduleItem(**x))
-        self.schedule = cleaned_sched
         # Teachers (optional in älteren Dateien)
-        self.teachers = []
+        teachers = []
         for x in obj.get("teachers", []):
             try:
                 # Abwärtkompatibel: fehlende S2/K2 auf "" setzen
-                if "S2" not in x:
-                    x["S2"] = ""
-                if "K2" not in x:
-                    x["K2"] = ""
-                self.teachers.append(Teacher(**x))
+                teachers.append(Teacher(**x))
             except Exception:
                 # robust gegen Altformat
                 lf = x.get("Lehrkraft", "") if isinstance(x, dict) else ""
@@ -1202,7 +1271,7 @@ class DataController(QObject):
                 k1 = x.get("K", "") if isinstance(x, dict) else ""
                 k2 = x.get("K2", "") if isinstance(x, dict) else ""
                 bel = x.get("Belastung", "") if isinstance(x, dict) else ""
-                self.teachers.append(Teacher(
+                teachers.append(Teacher(
                     Lehrkraft=lf,
                     UPZ=upz,
                     WS=ws,
@@ -1214,46 +1283,53 @@ class DataController(QObject):
                 ))
         # Quelleinträge ergänzen ältere Pläne abwärtskompatibel aus dem bestehenden Lehrkräftemodell.
         if "teacher_roster_source" in obj:
-            self.teacher_roster_source = {
+            teacher_roster = {
                 str(code).strip(): str(upz or "").strip()
                 for code, upz in (obj.get("teacher_roster_source") or {}).items()
                 if str(code).strip()
             }
         else:
-            self.teacher_roster_source = {
+            teacher_roster = {
                 str(teacher.Lehrkraft or "").strip(): str(teacher.UPZ or "").strip()
-                for teacher in self.teachers
+                for teacher in teachers
                 if str(teacher.Lehrkraft or "").strip()
                 and str(teacher.UPZ or "").strip()
             }
         if "course_source" in obj:
-            self.course_source = {}
+            courses = {}
             for code, values in (obj.get("course_source") or {}).items():
                 key = str(code).strip()
                 if key:
                     values = values or {}
-                    self.course_source[key] = {
+                    courses[key] = {
                         field_name: str(values.get(field_name, "") or "").strip()
                         for field_name in ("WS", "S", "K")
                     }
         else:
-            self.course_source = {
+            courses = {
                 str(teacher.Lehrkraft or "").strip(): {
                     "WS": str(teacher.WS or ""), "S": str(teacher.S or ""), "K": str(teacher.K or "")
                 }
-                for teacher in self.teachers
+                for teacher in teachers
                 if str(teacher.Lehrkraft or "").strip()
                 and any(str(getattr(teacher, name, "") or "").strip() for name in ("WS", "S", "K"))
             }
 
-        # Index und abgeleitete Lehrkräftedaten aus den geladenen Quellen aktualisieren.
-        self.teachers = self._teachers_from_import_sources(
-            self.exams, self.teacher_roster_source, self.course_source
+        # Erst den vollständigen Plan vorbereiten, dann Daten und Historie ersetzen.
+        teachers = self._teachers_from_import_sources(
+            exams, teacher_roster, courses, previous_teachers=teachers, settings=settings
         )
+        self.exams = exams
+        self.settings = settings
+        self.schedule = cleaned_sched
+        self.teachers = teachers
+        self.teacher_roster_source = teacher_roster
+        self.course_source = courses
         self._rebuild_teacher_index()
 
         # Schule (optional in älteren Dateien)
         self.school_name = obj.get("school_name") or None
+        self.clear_history()
         self.dataChanged.emit()
 
     def save_file(self, path: str):
@@ -2209,7 +2285,8 @@ class RightModel(QAbstractTableModel):
             # Undo/Redo: Move als Command erfassen (auch wenn Herkunft PARKING war)
             try:
                 # Helper: Zustand eines Items im aktuellen Plan
-                self.dc.push_command(MoveExamsCommand(before_states, after_states))
+                if before_states != after_states:
+                    self.dc.push_command(MoveExamsCommand(before_states, after_states))
             except Exception:
                 pass
 
@@ -2795,7 +2872,8 @@ class ParkingModel(QAbstractTableModel):
                 self.dc.dataChanged.emit()
                 # Undo/Redo: MoveCommand pushen
                 try:
-                    self.dc.push_command(MoveExamCommand(ex_idx, before_state, after_state))
+                    if before_state != after_state:
+                        self.dc.push_command(MoveExamCommand(ex_idx, before_state, after_state))
                     self.dc.uiRefreshRequested.emit()  # neu: UI soll Actions/Views sofort aktualisieren
                 except Exception:
                     pass
@@ -3362,13 +3440,13 @@ class MainWindow(QMainWindow):
         except (AttributeError, RuntimeError):
             return False
 
-    def _allow_import_while_solver_idle(self) -> bool:
+    def _allow_data_replacement_while_solver_idle(self) -> bool:
         if not self._solver_is_running():
             return True
         QMessageBox.information(
             self,
             "Solver läuft",
-            "Während eines laufenden Planungsdurchlaufs können keine CSV-Daten importiert werden. Bitte warten Sie, bis der Solver beendet ist.",
+            "Bitte warten Sie auf den Abschluss des Solverlaufs, bevor Sie einen Plan öffnen oder CSV-Daten importieren.",
         )
         return False
 
@@ -3392,6 +3470,8 @@ class MainWindow(QMainWindow):
         self.dc.status(message)
 
     def on_open(self):
+        if not self._allow_data_replacement_while_solver_idle():
+            return
         # Qt-eigenen (nicht-nativen) Dialog erzwingen, damit Qt-Übersetzungen greifen
         dlg = QFileDialog(self, "Öffnen", WORK_DIR)
         dlg.setAcceptMode(QFileDialog.AcceptOpen)
@@ -3499,7 +3579,7 @@ class MainWindow(QMainWindow):
             QMessageBox.critical(self, "Fehler", str(e))
       
     def on_import(self):
-        if not self._allow_import_while_solver_idle():
+        if not self._allow_data_replacement_while_solver_idle():
             return
         # Qt-eigenen (nicht-nativen) Dialog erzwingen
         start_dir = self.dc.last_csv_dir or ""
@@ -3674,7 +3754,7 @@ class MainWindow(QMainWindow):
         dlg.exec()
 
     def on_teachers_import(self):
-        if not self._allow_import_while_solver_idle():
+        if not self._allow_data_replacement_while_solver_idle():
             return
         # Qt-eigenen (nicht-nativen) Dialog erzwingen
         start_dir = self.dc.last_csv_dir or ""
@@ -3716,7 +3796,7 @@ class MainWindow(QMainWindow):
             QMessageBox.critical(self, "Fehler", str(e))
 
     def on_courses_import(self):
-        if not self._allow_import_while_solver_idle():
+        if not self._allow_data_replacement_while_solver_idle():
             return
         # Qt-eigenen (nicht-nativen) Dialog erzwingen
         start_dir = self.dc.last_csv_dir or ""
@@ -3896,7 +3976,7 @@ class MainWindow(QMainWindow):
             conflicts = []
             if removed:
                 for it in self.dc.schedule or []:
-                    room = (it.Raum or "").strip()
+                    room = it.Raum or ""
                     if room in removed:
                         conflicts.append(room)
                 # eindeutige Konflikträume
@@ -3961,50 +4041,16 @@ class MainWindow(QMainWindow):
                 QMessageBox.warning(self, "Ungültige Zeitstruktur", str(error)
                                     + "\n\nDie bisherigen Einstellungen bleiben erhalten.")
                 return
-            if new_time.n_slots < old_time.n_slots:
-                occupied = sorted({
-                    f"{it.Tag}{it.Woche}: Slot {it.SlotIndex + 1}, Raum {it.Raum}"
-                    for it in self.dc.schedule
-                    if (it.Raum or "").strip() and it.Woche is not None
-                    and it.Tag is not None and it.SlotIndex is not None
-                    and it.SlotIndex >= new_time.n_slots
-                })
-                if occupied:
-                    QMessageBox.warning(
-                        self, "Slotzahl kann nicht verringert werden",
-                        "Die folgenden Slots sind noch mit Prüfungen belegt:\n\n"
-                        + "\n".join(occupied)
-                        + "\n\nBitte verschieben Sie diese Prüfungen oder parken Sie sie, "
-                          "bevor Sie die Slotzahl verringern. Die Einstellungen bleiben unverändert."
-                    )
-                    return
-            self.dc.settings.time = new_time
-            for item in self.dc.schedule:
-                self.dc.recompute_item_time(item)
-            self.dc.evaluate_conflicts()
-            self.dc.evaluate_fair_day_distribution()
-            self.dc.dataChanged.emit()
-            self.refresh_views()
-            # Dirty-Flag nur setzen, wenn sich etwas geändert hat
+            if new_time == old_time:
+                return
+            cmd = TimeSettingsChangeCommand(old_time, new_time)
             try:
-                changed = False
-                # Versuche feldweisen Vergleich gängiger Attribute
-                for attr in ("n_slots", "start_time", "slot_len_min", "break_len_min", "week1_date", "week2_date",
-                             "prep_duration_min", "prep_buffer_min"):
-                    if getattr(old_time, attr, None) != getattr(new_time, attr, None):
-                        changed = True
-                        break
-                # Fallback: falls verfügbar, dict- oder repr-Vergleich
-                if not changed:
-                    if getattr(old_time, "__dict__", None) is not None and getattr(new_time, "__dict__", None) is not None:
-                        changed = old_time.__dict__ != new_time.__dict__
-                    else:
-                        changed = repr(old_time) != repr(new_time)
-                if changed:
-                    self.dc.mark_dirty_and_emit()
-            except Exception:
-                # Bei Vergleichsproblem: sicherheitshalber als geändert markieren
-                self.dc.mark_dirty_and_emit()
+                cmd.apply(self.dc)
+            except InvalidPlanChange as error:
+                QMessageBox.warning(self, "Slotzahl kann nicht verringert werden", str(error))
+                return
+            self.dc.push_command(cmd)
+            self._apply_after_undo_redo(cmd.label())
 
     def on_constraints(self):
         dlg = ConstraintsDialog(self, self.dc.settings.constraints, self.dc.settings.time.n_slots)
@@ -4115,7 +4161,7 @@ class MainWindow(QMainWindow):
         # Plan in GUI bernehmen
         # Wichtig: Items ohne zugewiesenen Raum (leer/None) sind "geparkt" und
         # erhalten Woche/Tag/SlotIndex/Uhrzeit = None sowie Raum = "".
-        self.dc.schedule = []
+        schedule = []
         for r in schedule_rows:
             raum_in = r.get("Raum")
             is_parking = (raum_in is None) or (str(raum_in).strip() == "")
@@ -4129,7 +4175,7 @@ class MainWindow(QMainWindow):
                 tag = r.get("Tag")
                 slot = r.get("SlotIndex")
                 raum_out = raum_in
-            self.dc.schedule.append(ScheduleItem(
+            schedule.append(ScheduleItem(
                 ExamIdx=r.get("ExamIdx"),
                 Schueler=r.get("Schueler"),
                 Fach=r.get("Fach"),
@@ -4141,6 +4187,8 @@ class MainWindow(QMainWindow):
                 SlotIndex=slot,
                 Raum=raum_out
             ))
+        self.dc.schedule = schedule
+        self.dc.clear_history()
         # Nach Solverlauf Konflikte berechnen
         self.dc.evaluate_conflicts()
         # Faire Tagesverteilung neu bewerten
@@ -4229,6 +4277,8 @@ class MainWindow(QMainWindow):
         box.exec()
 
     def _apply_after_undo_redo(self, msg: Optional[str]):
+        if msg is None:
+            return
         # Nach Undo/Redo: Konflikte neu, Views aktualisieren, Status zeigen
         self.dc.clear_highlight()
         self.dc.evaluate_conflicts()
@@ -4246,21 +4296,29 @@ class MainWindow(QMainWindow):
                 self.examsDialog.sync_beisitzer_from_dc()
             except Exception:
                 pass
-        if msg:
-            self.statusBar().showMessage(msg, 4000)
+        self.statusBar().showMessage(msg, 4000)
         self._update_undo_redo_actions()
         # Undo/Redo bedeutet geänderte Daten (bis zum nächsten Speichern)
         self.dc._dirty = True
         # Zählung aktualisieren
         self._update_day_counts_label()
 
-    def on_undo(self):
-        msg = self.dc.undo()
+    def _run_history_action(self, action):
+        if self._solver_is_running():
+            QMessageBox.information(self, "Solver läuft", "Bitte warten Sie auf den Abschluss des Solverlaufs.")
+            return
+        try:
+            msg = action()
+        except InvalidPlanChange as error:
+            QMessageBox.warning(self, "Änderung nicht möglich", str(error))
+            return
         self._apply_after_undo_redo(msg)
 
+    def on_undo(self):
+        self._run_history_action(self.dc.undo)
+
     def on_redo(self):
-        msg = self.dc.redo()
-        self._apply_after_undo_redo(msg)
+        self._run_history_action(self.dc.redo)
 
     def on_search(self):
         dlg = SearchDialog(self)
@@ -4705,7 +4763,11 @@ class MainWindow(QMainWindow):
                     return
                 # Undo/Redo: als ein Schritt erfassen
                 cmd = ChangeRoomCommand(old_room, new_room)
-                cmd.apply(self.dc)
+                try:
+                    cmd.apply(self.dc)
+                except InvalidPlanChange as error:
+                    QMessageBox.warning(self, "Änderung nicht möglich", str(error))
+                    return
                 self.dc.push_command(cmd)
                 # UI aktualisieren (Modell neu aufbauen, Spaltenbreiten setzen)
                 self.refresh_views()
