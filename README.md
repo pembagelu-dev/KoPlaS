@@ -8,6 +8,7 @@ Die Bedienoberfläche und die Exportdokumente sind auf deutschsprachige Schulen 
 
 - Import von Prüfungsdaten sowie Lehrkräfte- und Oberstufenkursdaten aus ASV-bezogenen CSV-Dateien
 - Automatische Planung von Prüfungszeiten und Räumen mit CP-SAT- und MIP-Optimierung
+- Machbarkeitsanalyse mit kurzer Raumprüfung und Änderungsvorschlägen vor der Zuteilung
 - Konfigurierbare harte und weiche Planungsbedingungen, darunter Tages- und Wochenregeln, Abstände, Verfügbarkeiten und Prüfungsblöcke
 - Manuelle Anpassung des Plans per Drag-and-drop mit laufender Konfliktprüfung
 - Prüfungsblöcke mit bis zu fünf gekoppelten Prüfungen
@@ -56,8 +57,8 @@ python -m pip install PySide6 pandas ortools python-docx openpyxl
 
 | Datei | Aufgabe |
 | --- | --- |
-| `KoPlaS.py` (1.2.10 Build 74) | Grafische Desktop-Anwendung, Datenverwaltung, interaktive Planung und Exportsteuerung |
-| `kolloPlaner.py` (0.2 Build 23) | Solver-Logik für die Zeit- und Raumplanung mit CP-SAT und MIP |
+| `KoPlaS.py` (1.2.11 Build 79) | Grafische Desktop-Anwendung, Datenverwaltung, interaktive Planung und Exportsteuerung |
+| `kolloPlaner.py` (0.2 Build 27) | Solver-Logik für die Zeit- und Raumplanung mit CP-SAT und MIP |
 | `import_asv.py` (0.1 Build 6) | Einlesen und Umformen von ASV-CSV-Daten für den Import in den Planungsablauf |
 | `export.py` (0.1 Build 14) | Erzeugung der Word-Pläne und Excel-Tabellen |
 | `report.py` (0.3 Build 9) | Erstellung des Word-Statistik- und Belastungsreports |
@@ -71,7 +72,15 @@ python -m pip install PySide6 pandas ortools python-docx openpyxl
 
 ## Version und Änderungshistorie
 
-**Aktuelle Version 1.2.10 (Build 74) · Solver 0.2 (Build 23)**
+**Aktuelle Version 1.2.11 (Build 79) · Solver 0.2 (Build 27)**
+
+### Version 1.2.11
+
+- Die Solver-Endmeldung führt geringe Schülerabstände einmal auf. Startwünsche nennen Schülername und Fach.
+- Die Raumdetails nennen die Gründe für fehlende Raumzuweisungen. Die Kommandozeile gibt die Parkplatzanzahl aus.
+
+- „Analyse“ unter Einstellungen → Bedingungen prüft auch noch nicht übernommene Eingaben. Ein kleines Fenster zeigt den Fortschritt und fasst Engpässe und Änderungsvorschläge zusammen.
+- Der Kurzlauf prüft die harten Bedingungen mit einem Zeitbudget von rund 60 Sekunden. Eine zulässige Zeitbelegung genügt für die Meldung „Plan besitzt keine unlösbaren Engstellen“.
 
 ### Version 1.2.10
 

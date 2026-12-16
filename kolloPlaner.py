@@ -1,8 +1,9 @@
-Version = "0.2 (Build 24)"
+Version = "0.2 (Build 27)"
 
 import sys
 import pandas as pd
 from collections import Counter, defaultdict
+from contextvars import ContextVar
 from itertools import combinations
 from typing import List, Dict, Tuple, Optional, Set
 from dataclasses import dataclass, field, replace
@@ -19,6 +20,9 @@ MIP_ROOM_SOFTENING = 10000
 
 CP_WORKERS = 0
 REFINEMENT_BUDGET_SHARE = 0.10
+ANALYSIS_TIME_LIMIT_SEC = 60
+MAX_SLOTS_PER_DAY = 50
+SOLUTION_STATUSES = (cp_model.OPTIMAL, cp_model.FEASIBLE)
 
 SECOND_SLOT_WEIGHT = 1000
 
@@ -86,9 +90,10 @@ class ConstraintsConfig:
 # --- Verbose / Diagnose ---
 VERBOSE = True
 LOG_CALLBACK = None
+_quiet_log = ContextVar("quiet_solver_log", default=False)
 
 def vprint(*args, **kwargs):
-    if VERBOSE:
+    if VERBOSE and not _quiet_log.get():
         msg = " ".join(str(a) for a in args)
         if LOG_CALLBACK:
             try:
@@ -132,7 +137,10 @@ def parse_day_token(token: str) -> Tuple[int, int]:
     week_str = token[2:]
     if day not in DAYS:
         raise ValueError(f"Ungueltiger Wochentag: {day}")
-    week = int(week_str)
+    try:
+        week = int(week_str)
+    except ValueError:
+        raise ValueError(f"Woche muss 1 oder 2 sein: {token}") from None
     if week not in WEEKS:
         raise ValueError(f"Woche muss 1 oder 2 sein: {token}")
     day_index = DAYS.index(day)
@@ -151,13 +159,14 @@ def enumerate_all_day_slots(params: ScheduleParams,
                 res.append((w, d, s))
     return res
 
-def pretty_time_for_slot(params: ScheduleParams, w: int, d: int, s: int) -> str:
+def slot_start_minutes(params: ScheduleParams, w: int, d: int, s: int) -> int:
     start_str, slot_min, break_min = params.timing_per_day[(w, d)]
     h, m = [int(x) for x in start_str.strip().split(":")]
-    total_min = h * 60 + m + s * (slot_min + break_min)
-    H = total_min // 60
-    M = total_min % 60
-    return f"{H:02d}:{M:02d}"
+    return h * 60 + m + s * (slot_min + break_min)
+
+def pretty_time_for_slot(params: ScheduleParams, w: int, d: int, s: int) -> str:
+    hours, minutes = divmod(slot_start_minutes(params, w, d, s), 60)
+    return f"{hours:02d}:{minutes:02d}"
 
 def read_exams_from_csv(path: str) -> List['Exam']:
     records = parse_csv(path)
@@ -202,10 +211,12 @@ class ColloquiumScheduler:
                  params: ScheduleParams,
                  config: ConstraintsConfig,
                  unavailability: Dict[str, Set[Tuple[int, int]]],
-                 no_exam_days: Set[Tuple[int, int]]):
+                 no_exam_days: Set[Tuple[int, int]],
+                 *, analysis_deadline: Optional[float] = None):
         self.exams = exams
         self.params = params
         self.config = config
+        self._analysis_deadline = analysis_deadline
         # Separater Bericht; solve() und extract_schedule() behalten ihre API.
         self.feedback = {"status": None, "summary": "", "findings": [],
                          "suggestions": [], "wishes": [], "room_notes": []}
@@ -225,6 +236,7 @@ class ColloquiumScheduler:
         self.model = cp_model.CpModel()
         self.x = {}
         for e in self.exams:
+            self._check_analysis_deadline()
             for gslot in range(len(self.all_slots)):
                 self.x[(e.idx, gslot)] = self.model.NewBoolVar(f"x_e{e.idx}_g{gslot}")
 
@@ -262,9 +274,14 @@ class ColloquiumScheduler:
         except Exception:
             pass
 
+    def _check_analysis_deadline(self):
+        if self._analysis_deadline is not None and time.monotonic() >= self._analysis_deadline:
+            raise TimeoutError
+
     def _build_teacher_day_struct(self):
         # Einmalige Konstruktion belegter Slots pro Person und Tag.
         for teacher, exs in self._exams_by_teacher.items():
+            self._check_analysis_deadline()
             for (w, d), day_slots in self.day_to_gslots.items():
                 nslots = len(day_slots)
                 if nslots == 0:
@@ -303,6 +320,7 @@ class ColloquiumScheduler:
 
         for group in [students, pruefer, beisitzer]:
             for _, exs in group.items():
+                self._check_analysis_deadline()
                 if len(exs) <= 1:
                     continue
                 for g in range(num_slots):
@@ -318,6 +336,7 @@ class ColloquiumScheduler:
         vprint("[Constraints] Personen mit mehreren Rollen am selben Tag (potenziell kritisch):",
                sum(1 for v in role_union.values() if len(v) > 1))
         for _, exs in role_union.items():
+            self._check_analysis_deadline()
             if len(exs) <= 1:
                 continue
             for g in range(num_slots):
@@ -333,6 +352,7 @@ class ColloquiumScheduler:
         perm_pairs = 0
         perm_pairs_list: List[Tuple[str, str]] = []  # NEU: konkrete (P,B)-Paare für Ausgabe
         for (P, B), exs_pb in pair_map.items():
+            self._check_analysis_deadline()
             if (B, P) in pair_map:
                 key = tuple(sorted([P, B]))
                 if key in seen:
@@ -363,6 +383,7 @@ class ColloquiumScheduler:
         R = len(self.params.rooms) if getattr(self.params, "rooms", None) else 0
         if R > 0:
             for gslot in range(len(self.all_slots)):
+                self._check_analysis_deadline()
                 self.model.Add(sum(self.x[(e.idx, gslot)] for e in self.exams) <= R)
         else:
             vprint("Nicht genügend Räume definiert. Kapazitätsgrenze pro Slot kann nicht gesetzt werden.")
@@ -393,6 +414,7 @@ class ColloquiumScheduler:
             self.model.Add(sum(present) <= limit).OnlyEnforceIf(self._require_subject_rooms)
 
         for slots in self.day_to_gslots.values():
+            self._check_analysis_deadline()
             limit_subjects(by_subject, room_count, slots)
             for groups in by_person.values():
                 limit_subjects(groups, 1, slots)
@@ -421,6 +443,7 @@ class ColloquiumScheduler:
             for e in self.exams:
                 by_student[e.schueler].append(e)
             for _, exs in by_student.items():
+                self._check_analysis_deadline()
                 for w in WEEKS:
                     vars_week = []
                     for e in exs:
@@ -437,6 +460,7 @@ class ColloquiumScheduler:
             for _, exs in groups.items():
                 exs_sorted = sorted(exs, key=lambda e: e.schueler)
                 for i in range(0, len(exs_sorted), block_size):
+                    self._check_analysis_deadline()
                     chunk = exs_sorted[i:i+block_size]
                     if len(chunk) <= 1:
                         continue
@@ -454,6 +478,7 @@ class ColloquiumScheduler:
                     else:
                         self.model.Add(sum(zvars) == 1)
                         for z, (w, d), s0, day_slots in zinfo:
+                            self._check_analysis_deadline()
                             for j, e in enumerate(chunk):
                                 gslot = day_slots[s0 + j]
                                 self.model.Add(self.x[(e.idx, gslot)] == 1).OnlyEnforceIf(z)
@@ -464,6 +489,7 @@ class ColloquiumScheduler:
         # 3) Abwesenheiten Prüfer/Beisitzer (hart)
         if self.config.hard_unavailability:
             for e in self.exams:
+                self._check_analysis_deadline()
                 unavailable_days = set()
                 if e.pruefer in self.unavailability:
                     unavailable_days |= self.unavailability[e.pruefer]
@@ -491,9 +517,11 @@ class ColloquiumScheduler:
             max_day_ord = ordinal - 1
 
             for _, exs in by_student.items():
+                self._check_analysis_deadline()
                 if len(exs) <= 1:
                     continue
                 for i in range(len(exs)):
+                    self._check_analysis_deadline()
                     for j in range(i + 1, len(exs)):
                         e1, e2 = exs[i], exs[j]
                         d1 = self.model.NewIntVar(0, max_day_ord, f"d1_e{e1.idx}_{e2.idx}")
@@ -531,6 +559,7 @@ class ColloquiumScheduler:
                     exams_by_person[beisitzer].append(e)
 
             for person, exs in exams_by_person.items():
+                self._check_analysis_deadline()
                 day_used_vars = []
                 for (w, d), day_slots in self.day_to_gslots.items():
                     used = self.model.NewBoolVar(f"tday_{person}_w{w}d{d}")
@@ -552,6 +581,7 @@ class ColloquiumScheduler:
         # (Prüfer + Beisitzer, sofern Beisitzer nicht ignoriert/leer). Dadurch zählt diese Regel
         # Einsätze in beiden Rollen in die Tagesobergrenze mit ein.
         for teacher, exs in exams_by_teacher.items():
+            self._check_analysis_deadline()
             max_per_day = self.config.max_per_day_by_teacher.get(teacher, self.config.default_max_per_day)
             for (w, d), day_slots in self.day_to_gslots.items():
                 self.model.Add(sum(self.x[(e.idx, g)] for e in exs for g in day_slots) <= max_per_day)
@@ -561,6 +591,7 @@ class ColloquiumScheduler:
 
         # 8) Keine Lücken pro Prüfer/Tag (hart) – effizient via gemeinsamen b-Vektoren
         for teacher, _ in exams_by_teacher.items():
+            self._check_analysis_deadline()
             if self._diagnostic_allow_gaps:
                 continue
             for (w, d), day_slots in self.day_to_gslots.items():
@@ -781,7 +812,19 @@ class ColloquiumScheduler:
             days -= self.unavailability.get(exam.beisitzer, set())
         return days
 
-    def _infeasibility_findings(self):
+    def _teacher_capacity(self, person, exams, domains):
+        days = set().union(*(domains[exam.idx] for exam in exams))
+        slots = sorted((len(self.day_to_gslots[day]) for day in days), reverse=True)
+        c = self.config
+        daily_limit = c.max_per_day_by_teacher.get(person, c.default_max_per_day)
+        max_days = len(days)
+        # Leere Beisitzer können eine Slotressource sein. Das Einsatztagelimit gilt für Lehrkräfte.
+        if (person and person.strip() == person and c.hard_max_days_per_teacher_enabled
+                and c.hard_max_days_per_teacher_K is not None):
+            max_days = min(max_days, max(0, c.max_days_by_teacher.get(person, c.hard_max_days_per_teacher_K)))
+        return days, slots, daily_limit, max_days
+
+    def _infeasibility_findings(self, domains=None):
         """Nur notwendige Bedingungen melden; keine Regel ohne Beleg beschuldigen."""
         findings = []
         def tag(day):
@@ -791,7 +834,8 @@ class ColloquiumScheduler:
             findings.append(f"Raumkapazität: {len(self.exams)} Prüfungen, aber nur {capacity} "
                             "Plätze. Ergänzen Sie Räume oder Slots oder geben Sie weitere Prüfungstage frei "
                             "(Einstellungen → Räume/Zeit/Bedingungen).")
-        domains = {e.idx: self._available_days(e) for e in self.exams}
+        if domains is None:
+            domains = {e.idx: self._available_days(e) for e in self.exams}
         students = defaultdict(list)
         for e in self.exams:
             students[e.schueler].append(e)
@@ -804,15 +848,9 @@ class ColloquiumScheduler:
                 findings.append(f"Prüfung #{e.idx} ({e.schueler}, {e.fach}): {e.pruefer} ist zugleich "
                                 "Prüfer und Beisitzer. Weisen Sie unterschiedliche Lehrkräfte zu.")
         for person, exams in self._exams_by_teacher.items():
-            days = set().union(*(domains[e.idx] for e in exams))
-            limit = self.config.max_per_day_by_teacher.get(person, self.config.default_max_per_day)
-            capacities = sorted((min(limit, len(self.day_to_gslots[day])) for day in days), reverse=True)
-            max_days = len(days)
-            if self.config.hard_max_days_per_teacher_enabled and self.config.hard_max_days_per_teacher_K is not None:
-                person_K = self.config.max_days_by_teacher.get(person, self.config.hard_max_days_per_teacher_K)
-                max_days = min(max_days, max(0, person_K))
-                capacities = capacities[:max(0, person_K)]
-            possible = sum(capacities)
+            self._check_analysis_deadline()
+            days, slots, limit, max_days = self._teacher_capacity(person, exams, domains)
+            possible = sum(min(limit, count) for count in slots[:max_days])
             if len(exams) > possible:
                 p = sum(e.pruefer == person for e in exams)
                 b = sum(e.beisitzer == person for e in exams)
@@ -837,6 +875,7 @@ class ColloquiumScheduler:
                                     f"{available} möglich. Erhöhen Sie das Tageslimit oder ermöglichen Sie "
                                     "weitere gemeinsame Prüfungstage (Einstellungen → Bedingungen).")
         for student, exams in students.items():
+            self._check_analysis_deadline()
             weeks = {w for w, _ in set().union(*(domains[e.idx] for e in exams))}
             # Entspricht der exakten Wochenregel des Modells: je Woche mit Slots = 1.
             model_weeks = {w for w, _, _ in self.all_slots}
@@ -853,6 +892,7 @@ class ColloquiumScheduler:
             gap = self.config.hard_min_gap_days_same_student
             if gap is not None and len(exams) > 1:
                 for i, first in enumerate(exams):
+                    self._check_analysis_deadline()
                     for second in exams[i + 1:]:
                         distances = [abs((w1 - w2) * 7 + d1 - d2)
                                      for w1, d1 in domains[first.idx] for w2, d2 in domains[second.idx]
@@ -881,12 +921,7 @@ class ColloquiumScheduler:
                                         "Prüfen Sie Abwesenheiten, Slotzahl oder Kopplung.")
         return findings
 
-    def _probe_changes(self):
-        """Bis zu 12 s Suchzeit plus Modellaufbau; Einstellungen und Hauptmodell bleiben erhalten.
-
-        FEASIBLE ist ein Nachweis für das geänderte Zeitmodell, UNKNOWN keine Aussage.
-        Raumkonstanz wird erst bei der anschließenden Raumvergabe geprüft.
-        """
+    def _change_variants(self):
         variants = []
         c = self.config
         if c.hard_max_days_per_teacher_enabled and c.hard_max_days_per_teacher_K is not None:
@@ -919,6 +954,11 @@ class ColloquiumScheduler:
                             self.no_exam_days, False,
                             replace(self.params, slots_per_day={day: slots + 1 if slots > 0 else 0
                                                                for day, slots in self.params.slots_per_day.items()})))
+        return variants
+
+    def _probe_changes(self):
+        """Prüft Varianten des Zeitmodells im Diagnosebudget des regulären Solverlaufs."""
+        variants = self._change_variants()
         results = []
         deadline = time.monotonic() + 12
         for label, config, blocked, allow_gaps, params in variants:
@@ -945,6 +985,182 @@ class ColloquiumScheduler:
         if len(results) < len(variants):
             results.append("Weitere Varianten wurden wegen des Diagnosezeitbudgets nicht untersucht.")
         return results
+
+    def _ungrouped_findings(self):
+        findings = []
+        size = self.config.grouping_block_size
+        if self.config.hard_grouping_enabled and size in (2, 3, 4, 5):
+            max_slots = max(map(len, self.day_to_gslots.values()), default=0)
+            for (topic, subject, teacher), exams in group_exams_for_blocking(self.exams).items():
+                for start in range(0, len(exams), size):
+                    length = min(size, len(exams) - start)
+                    if length > max(1, max_slots):
+                        findings.append(f"Kopplung nicht erzwungen: Thema „{topic}“, Fach {subject}, "
+                                        f"Prüfer {teacher}: kein Tag hat {length} Slots. "
+                                        "Prüfen Sie Slotzahl oder Blockgröße.")
+        return findings
+
+    def _analyze_capacity(self, report):
+        days = frozenset(self.day_to_gslots)
+        room_count = len(self.params.rooms)
+        domains = {exam.idx: self._available_days(exam) for exam in self.exams}
+        report["findings"].extend(self._infeasibility_findings(domains))
+
+        domain_counts = Counter(frozenset(domain) for domain in domains.values() if domain)
+        required_rooms = (len(self.exams) + len(self.all_slots) - 1) // len(self.all_slots)
+        for window in sorted(domain_counts.keys() - {days}, key=lambda domain: sorted(domain)):
+            self._check_analysis_deadline()
+            demand = sum(count for domain, count in domain_counts.items() if domain <= window)
+            slots = sum(len(self.day_to_gslots[day]) for day in window)
+            if demand > slots * room_count:
+                report["findings"].append(f"Für {demand} Prüfungen kommen nur {self._day_labels(window)} "
+                                          f"infrage. Dort gibt es {slots * room_count} Raumplätze.")
+                required_rooms = max(required_rooms, (demand + slots - 1) // slots)
+
+        preferred_changes = []
+        if required_rooms > room_count:
+            rooms = list(self.params.rooms)
+            room_names = set(rooms)
+            for number in range(1, required_rooms - room_count + 1):
+                name = f"Diagnoseraum {number}"
+                while name in room_names:
+                    name += "_"
+                room_names.add(name)
+                rooms.append(name)
+            report["suggestions"].append(f"Unter Einstellungen → Räume mindestens {required_rooms} Prüfungsräume "
+                                         "bereitstellen, falls Slots und Prüfungstage gleich bleiben. Alternativ "
+                                         "mehr Slots unter Einstellungen → Zeit oder weitere gemeinsame Tage ermöglichen.")
+            preferred_changes.append((f"Prüfungsräume von {room_count} auf {required_rooms} erhöhen",
+                                      self.config, self.no_exam_days, False, replace(self.params, rooms=rooms)))
+
+        c = self.config
+        for person, exams in sorted(self._exams_by_teacher.items(), key=lambda item: item[0] or ""):
+            self._check_analysis_deadline()
+            if not person:
+                continue
+
+            exams = list({exam.idx: exam for exam in exams}.values())
+            _, slots, daily_limit, days_allowed = self._teacher_capacity(person, exams, domains)
+            exam_counts = Counter(subject_core(exam.fach) for exam in exams)
+            most_slots = max(slots, default=0)
+            subject_days = self._min_subject_days(exam_counts, min(daily_limit, most_slots))
+            if len(exam_counts) > 1 and subject_days > days_allowed:
+                report["findings"].append(f"Für {person} erfordern {len(exam_counts)} Fachkerne bei der aktuellen "
+                                          f"Tageskapazität mindestens {subject_days} Einsatztage mit fachreinen "
+                                          f"Räumen. Höchstens {days_allowed} sind möglich.")
+                report["suggestions"].append(f"Für {person} weitere gemeinsame Prüfungstage ermöglichen, "
+                                             "die individuellen Grenzen prüfen oder die Ausschüsse umbesetzen.")
+
+            capacity = sum(min(daily_limit, count) for count in slots[:days_allowed])
+            if capacity >= len(exams) and subject_days <= days_allowed:
+                continue
+            for needed in range(days_allowed + 1, len(slots) + 1):
+                if needed >= subject_days and sum(min(daily_limit, count) for count in slots[:needed]) >= len(exams):
+                    config = replace(c, max_days_by_teacher={**c.max_days_by_teacher, person: needed})
+                    report["suggestions"].append(f"Für {person} individuell mindestens {needed} Prüfungstage "
+                                                 "zulassen, falls die gemeinsamen Tage verfügbar bleiben.")
+                    preferred_changes.append((f"Individuelle Prüfungstage für {person} auf {needed} erhöhen",
+                                              config, self.no_exam_days, False, self.params))
+                    break
+            if len(exam_counts) <= days_allowed:
+                for needed in range(daily_limit + 1, most_slots + 1):
+                    if (self._min_subject_days(exam_counts, needed) <= days_allowed
+                            and sum(min(needed, count) for count in slots[:days_allowed]) >= len(exams)):
+                        config = replace(c, max_per_day_by_teacher={**c.max_per_day_by_teacher, person: needed})
+                        report["suggestions"].append(f"Für {person} individuell mindestens {needed} Prüfungen "
+                                                     "pro Tag zulassen, falls die Einsatztage gleich bleiben.")
+                        preferred_changes.append((f"Individuelle Prüfungen pro Tag für {person} auf {needed} erhöhen",
+                                                  config, self.no_exam_days, False, self.params))
+                        break
+        return preferred_changes
+
+    @staticmethod
+    def _min_subject_days(exam_counts, daily_capacity):
+        if daily_capacity <= 0:
+            return len(exam_counts)
+        return sum((count + daily_capacity - 1) // daily_capacity for count in exam_counts.values())
+
+    @staticmethod
+    def _day_labels(days):
+        return ", ".join(f"{DAYS[day]}{week}" for week, day in sorted(days)) or "keine"
+
+    def _solve_time_for_analysis(self, deadline):
+        model = self._time_model()
+        solver = cp_model.CpSolver()
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            return solver, cp_model.UNKNOWN
+        solver.parameters.max_time_in_seconds = remaining
+        solver.parameters.num_search_workers = 4
+        solver.parameters.stop_after_first_solution = True
+        return solver, solver.Solve(model)
+
+    def _selected_slots(self, solver):
+        slots = {}
+        for exam in self.exams:
+            self._check_analysis_deadline()
+            slots[exam.idx] = next((g for g in range(len(self.all_slots))
+                                    if solver.BooleanValue(self.x[exam.idx, g])), None)
+        return slots
+
+    def _analyze_rooms(self, solver, deadline, progress=None):
+        per_day = defaultdict(list)
+        selected = self._selected_slots(solver)
+        for exam in self.exams:
+            week, day, slot = self.all_slots[selected[exam.idx]]
+            per_day[week, day].append((exam, slot))
+        for index, ((week, day), exams) in enumerate(sorted(per_day.items())):
+            now = time.monotonic()
+            label = self._day_labels([(week, day)])
+            if progress is not None:
+                progress(60 + 26 * index // len(per_day), f"Raumvergabe für {label} wird geprüft")
+            day_deadline = now + (deadline - now) / (len(per_day) - index)
+            status, _ = self._solve_rooms_for_day(exams, week, day, deadline=day_deadline, feasibility_only=True)
+            if status not in SOLUTION_STATUSES:
+                return False
+        return True
+
+    def _probe_analysis_changes(self, preferred, deadline, progress=None):
+        variants = [variant for variant in self._change_variants()
+                    if not variant[3] and variant[1].hard_unavailability == self.config.hard_unavailability]
+        variants.sort(key=lambda variant: variant[4] is self.params)
+        attempted = 0
+        for label, config, blocked, _, params in preferred + variants:
+            now = time.monotonic()
+            if deadline - now < 1 or attempted >= 5:
+                break
+            slots = max(params.slots_per_day.values(), default=0)
+            if config.default_max_per_day > max(slots, self.config.default_max_per_day):
+                continue
+            if (config.hard_max_days_per_teacher_K != self.config.hard_max_days_per_teacher_K
+                    and config.hard_max_days_per_teacher_K > len(self.day_to_gslots)):
+                continue
+            if params.slots_per_day != self.params.slots_per_day and any(
+                count > MAX_SLOTS_PER_DAY or
+                (count > 0 and slot_start_minutes(params, *day, count - 1) + params.timing_per_day[day][1] >= 1440)
+                for day, count in params.slots_per_day.items()
+            ):
+                continue
+            if progress is not None:
+                progress(88 + attempted * 2, f"Änderung wird geprüft · {label}")
+            attempted += 1
+            trial_deadline = min(deadline, now + 6)
+            try:
+                trial = ColloquiumScheduler(self.exams, params, config, self.unavailability, blocked,
+                                            analysis_deadline=trial_deadline)
+                if trial._ungrouped_findings():
+                    continue
+                trial.add_basic_constraints()
+                trial.add_hard_constraints()
+                now = time.monotonic()
+                solver, status = trial._solve_time_for_analysis(now + 0.7 * (trial_deadline - now))
+                if status in SOLUTION_STATUSES and trial._analyze_rooms(solver, trial_deadline):
+                    return f"Mit Zeit- und Raumvergabe erfolgreich geprüft: {label}."
+            except TimeoutError:
+                continue
+        if attempted:
+            return "Für die getesteten Änderungen wurde im Analysezeitbudget keine vollständige Belegung nachgewiesen."
+        return ""
 
     def _solution_wishes(self, assigned):
         """Konkrete Abweichungen von messbaren Wünschen, aus der gültigen Lösung."""
@@ -1168,16 +1384,7 @@ class ColloquiumScheduler:
             if partial_rooms:
                 report["room_notes"].append("Die Fach- und Raumregeln lassen keine vollständige Zeitplanung zu. "
                                             "Prüfungen ohne regelkonformen Raum kommen auf den Parkplatz.")
-            if self.config.hard_grouping_enabled and self.config.grouping_block_size in (2, 3, 4, 5):
-                size = self.config.grouping_block_size
-                for key, exams in group_exams_for_blocking(self.exams).items():
-                    exams = sorted(exams, key=lambda e: e.schueler)
-                    for start in range(0, len(exams), size):
-                        chunk = exams[start:start + size]
-                        if len(chunk) > 1 and not any(len(slots) >= len(chunk) for slots in self.day_to_gslots.values()):
-                            report["findings"].append(f"Kopplung nicht erzwungen: Thema „{key[0]}“, Fach {key[1]}, "
-                                                      f"Prüfer {key[2]}: kein Tag hat {len(chunk)} Slots. "
-                                                      "Prüfen Sie Slotzahl oder Blockgröße.")
+            report["findings"].extend(self._ungrouped_findings())
         elif status == cp_model.INFEASIBLE:
             report["summary"] = "Mit den aktuellen Daten und harten Regeln ist kein Zeitplan möglich (nachgewiesen)."
             report["findings"] = self._infeasibility_findings()
@@ -1208,11 +1415,18 @@ class ColloquiumScheduler:
                                  *,
                                  refine: bool = False,
                                  deadline: Optional[float] = None) -> Dict[int, Optional[str]]:
-        time_limit = MIP_ROOM_SOLVER_LIMIT * REFINEMENT_BUDGET_SHARE if refine else MIP_ROOM_SOLVER_LIMIT
-        if deadline is not None:
+        _, rooms = self._solve_rooms_for_day(day_exams, w, d, refine=refine, deadline=deadline)
+        return rooms
+
+    def _solve_rooms_for_day(self, day_exams, w, d, *, refine=False, deadline=None, feasibility_only=False):
+        if feasibility_only:
+            time_limit = deadline - time.monotonic()
+        else:
+            time_limit = MIP_ROOM_SOLVER_LIMIT * REFINEMENT_BUDGET_SHARE if refine else MIP_ROOM_SOLVER_LIMIT
+        if deadline is not None and not feasibility_only:
             time_limit = min(time_limit, deadline - time.monotonic())
         if time_limit <= 0:
-            return {exam.idx: None for exam, _ in day_exams}
+            return cp_model.UNKNOWN, {exam.idx: None for exam, _ in day_exams}
         solve_deadline = time.monotonic() + time_limit
         # --- Diagnose: Eingang ---
         vprint(f"[MIP] Start Raumvergabe für {DAYS[d]} (Woche {w}) | Prüfungen an Tag: {len(day_exams)} | Räume: {len(self.params.rooms)}")
@@ -1285,6 +1499,8 @@ class ColloquiumScheduler:
             or any(len(subjects) > 1 for subjects in cluster_subjects)
             or any(len(slot_clusters[s]) != _par_by_slot[s] or len(slot_clusters[s]) > R for s in local_slots)
         )
+        if impossible and feasibility_only:
+            return cp_model.INFEASIBLE, {}
         if impossible:
             # --- Diagnose: genaue Slots mit Überlast ausgeben
             try:
@@ -1304,16 +1520,18 @@ class ColloquiumScheduler:
         a = [[model.NewBoolVar(f"a_c{c}_r{r}") for r in range(R)] for c in range(K)]
         z = {}
         for s in local_slots:
+            self._check_analysis_deadline()
+            active_clusters = sorted(slot_clusters[s])
             for r in range(R):
-                for c in range(K):
-                    if c in slot_clusters[s]:
-                        z[(s, r, c)] = model.NewBoolVar(f"z_s{s}_r{r}_c{c}")
+                for c in active_clusters:
+                    z[(s, r, c)] = model.NewBoolVar(f"z_s{s}_r{r}_c{c}")
 
         # Jeder Cluster genau ein Raum (tageweit)
         for c in range(K):
             model.Add(sum(a[c][r] for r in range(R)) == 1)
 
         for r in range(R):
+            self._check_analysis_deadline()
             subjects = []
             for members in clusters_by_subject.values():
                 used = model.NewBoolVar("fachkern_im_raum")
@@ -1323,6 +1541,7 @@ class ColloquiumScheduler:
 
         # z nur erlaubt, wenn a[c,r] = 1
         for s in local_slots:
+            self._check_analysis_deadline()
             for r in range(R):
                 for c in slot_clusters[s]:
                     model.Add(z[(s, r, c)] <= a[c][r])
@@ -1359,8 +1578,9 @@ class ColloquiumScheduler:
 
         # Bei aktivem Wunsch zuerst die Zahl der Räume minimieren und die
         # Raumreihenfolge nur als Tie-Breaker verwenden.
-        a_order_term = sum((r + 1) * a[c][r] for c in range(K) for r in range(R))
-        if self.config.soft_minimize_rooms_used or refine:
+        if not feasibility_only:
+            a_order_term = sum((r + 1) * a[c][r] for c in range(K) for r in range(R))
+        if not feasibility_only and (self.config.soft_minimize_rooms_used or refine):
             used_room = [model.NewBoolVar(f"used_r{r}") for r in range(R)]
             for c in range(K):
                 for r in range(R):
@@ -1386,7 +1606,7 @@ class ColloquiumScheduler:
                 model.Minimize(room_cost - (room_count_weight * (R + 1)) * sum(adjacent))
             else:
                 model.Minimize(room_cost)
-        else:
+        elif not feasibility_only:
             # Die früheren Raumlückenvariablen konnten im Minimierungsmodell stets 0 bleiben.
             model.Minimize(a_order_term)
 
@@ -1394,9 +1614,10 @@ class ColloquiumScheduler:
         if refine or deadline is not None:
             time_limit = solve_deadline - time.monotonic()
             if time_limit <= 0:
-                return {exam.idx: None for exam, _ in day_exams}
+                return cp_model.UNKNOWN, {exam.idx: None for exam, _ in day_exams}
         solver.parameters.max_time_in_seconds = time_limit
-        solver.parameters.num_search_workers = 1 if refine else MIP_ROOM_SOLVER_WORKER
+        solver.parameters.num_search_workers = 1 if refine or feasibility_only else MIP_ROOM_SOLVER_WORKER
+        solver.parameters.stop_after_first_solution = feasibility_only
         solver.parameters.log_search_progress = False
         solver.parameters.log_to_stdout = False
 
@@ -1437,6 +1658,8 @@ class ColloquiumScheduler:
         #    model.AddHint(var, val)
         
         status = cp_model.INFEASIBLE if impossible else solver.Solve(model)
+        if feasibility_only:
+            return status, {}
         if status == cp_model.INFEASIBLE or impossible:
             vprint(f"Raumvergabe für {DAYS[d]} (Woche {w}): Anforderungen zu hoch – es wird eine einfache Zuweisung versucht.")
             # Zusatzdiagnose: maximal gleichzeitige Cluster vs. Räume
@@ -1483,7 +1706,7 @@ class ColloquiumScheduler:
                                 partial[exam_id] = room
                                 occupied[room].add(slot)
                         break
-            return {e.idx: partial.get(e.idx) for e, _ in day_exams}
+            return status, {e.idx: partial.get(e.idx) for e, _ in day_exams}
 
         exam_to_room: Dict[int, Optional[str]] = {}
         for e, _ in day_exams:
@@ -1499,7 +1722,7 @@ class ColloquiumScheduler:
                 exam_to_room[e.idx] = None
             else:
                 used_by_slot_room[key] = e.idx
-        return exam_to_room
+        return status, exam_to_room
 
     def _refine_schedule(self, slots_by_exam, room_by_exam):
         """Search a few two-day neighborhoods of the timed schedule."""
@@ -1902,14 +2125,7 @@ class ColloquiumScheduler:
         return max(0, len(run) - 1) if len(sections) == len(set(sections)) else None
 
     def extract_schedule(self, solver: cp_model.CpSolver) -> List[Dict]:
-        e_to_gslot = {}
-        for e in self.exams:
-            gs_found = None
-            for gslot, (w, d, s) in enumerate(self.all_slots):
-                if solver.BooleanValue(self.x[(e.idx, gslot)]):
-                    gs_found = gslot
-                    break
-            e_to_gslot[e.idx] = gs_found
+        e_to_gslot = self._selected_slots(solver)
 
         per_day: Dict[Tuple[int, int], List[Tuple[Exam, int]]] = defaultdict(list)
         for e in self.exams:
@@ -1950,7 +2166,6 @@ class ColloquiumScheduler:
                     "SlotIndex": s, "Uhrzeit": pretty_time_for_slot(self.params, w, d, s),
                     "Raum": e_to_room.get(e.idx)
                 })
-        parked = [row for row in schedule if not row.get("Raum")]
         overages = {}
         if self.config.subject_quotas:
             counts = Counter((row["Woche"], DAYS.index(row["Tag"]), row["SlotIndex"], subject_core(row["Fach"]))
@@ -1963,11 +2178,6 @@ class ColloquiumScheduler:
                     f"Fachkontingent {subject}, {DAYS[day]}{week}, Slot {slot + 1}: "
                     f"{capacity + excess} parallele Prüfungen bei höchstens {capacity}."
                 )
-        if parked:
-            self.feedback["room_notes"].append(
-                f"{len(parked)} Prüfungen ohne Raum, im Parkplatz: "
-                + "; ".join(f"#{row['ExamIdx']} {row['Schueler']} ({row['Fach']})" for row in parked)
-                + ". Prüfen Sie die Raumzuweisung.")
         # Tatsächlich erzielte Raumlücken nennen, nicht pauschal Kompaktheit behaupten.
         room_slots = defaultdict(list)
         for row in schedule:
@@ -1981,6 +2191,83 @@ class ColloquiumScheduler:
         if self.log_detailed_feedback and (self.feedback["room_notes"] or overages):
             vprint(format_feedback(self.feedback))
         return schedule
+
+
+def analyze_feasibility(exams, params, config, unavailability, no_exam_days, *,
+                        time_limit_sec=ANALYSIS_TIME_LIMIT_SEC, progress=None):
+    """Prüft die harten Zeit- und Raumregeln innerhalb eines gemeinsamen Budgets."""
+    deadline = time.monotonic() + time_limit_sec
+    report = {"summary": "Die Machbarkeit ist im Analysezeitbudget offen geblieben.",
+              "findings": [], "suggestions": []}
+
+    def update(percent, phase):
+        if progress is not None:
+            progress(percent, phase)
+
+    update(5, "Planungsdaten werden geprüft")
+    rooms = [name.strip() for name in params.rooms or [] if name and name.strip()]
+    if not exams:
+        report["suggestions"].append("Importieren Sie zuerst Prüfungen.")
+    if not rooms:
+        report["suggestions"].append("Legen Sie unter Einstellungen → Räume mindestens einen Prüfungsraum an.")
+    elif len(set(rooms)) != len(rooms):
+        report["suggestions"].append("Vergeben Sie unter Einstellungen → Räume eindeutige Namen für die Prüfungsräume.")
+    if not any(count > 0 for count in params.slots_per_day.values()):
+        report["suggestions"].append("Legen Sie unter Einstellungen → Zeit mindestens einen Slot pro Tag fest.")
+    elif not enumerate_all_day_slots(params, no_exam_days):
+        report["suggestions"].append("Geben Sie unter Einstellungen → Bedingungen mindestens einen Prüfungstag frei.")
+    if report["suggestions"]:
+        report["summary"] = "Für den Solverstart sind Änderungen an den Planungsdaten nötig."
+        return report
+
+    log_token = _quiet_log.set(True)
+    try:
+        params = replace(params, rooms=rooms)
+        scheduler = ColloquiumScheduler(exams, params, config, unavailability, no_exam_days,
+                                        analysis_deadline=deadline)
+        update(15, "Raumkapazität und Lehrkrafteinsätze werden geprüft")
+        preferred_changes = scheduler._analyze_capacity(report)
+        blocked = bool(report["findings"])
+        if blocked:
+            report["summary"] = "Die Analyse hat Engpässe nachgewiesen, die eine vollständige Belegung verhindern."
+        else:
+            update(25, "Zeitmodell wird aufgebaut")
+            scheduler.add_basic_constraints()
+            scheduler.add_hard_constraints()
+            update(40, "Zulässige Zeitbelegung wird gesucht")
+            solver, status = scheduler._solve_time_for_analysis(deadline)
+            if status in SOLUTION_STATUSES:
+                now = time.monotonic()
+                if now < deadline:
+                    try:
+                        scheduler._analyze_rooms(solver, min(deadline, now + 5), update)
+                    except TimeoutError:
+                        pass  # Die zulässige Zeitbelegung steht bereits fest.
+                return {"summary": "Plan besitzt keine unlösbaren Engstellen. Ein Solverlauf kann gestartet werden."}
+            elif status == cp_model.INFEASIBLE:
+                report["summary"] = "Die harten Zeitregeln und Vorbedingungen der Raumvergabe sind unvereinbar."
+                report["findings"].append("Der Solver hat den Konflikt im Zeitmodell nachgewiesen. "
+                                          "Mehrere Regeln können daran beteiligt sein.")
+            elif status == cp_model.MODEL_INVALID:
+                report["summary"] = "Der Solver meldet ein ungültiges Zeitmodell."
+                report["findings"].append(scheduler.model.Validate() or solver.ResponseStats())
+                return report
+            else:
+                report["suggestions"].append("Für eine längere Suche prüfen Sie unter Bedingungen "
+                                             "das Zeitlimit für die reguläre Zuteilung.")
+
+        report["findings"].extend(scheduler._ungrouped_findings())
+        update(88, "Mögliche Änderungen werden geprüft")
+        tested = scheduler._probe_analysis_changes(preferred_changes, deadline, update)
+        if tested:
+            report["suggestions"].append(tested)
+        return report
+    except TimeoutError:
+        report["suggestions"].append("Weitere Prüfschritte sind im Analysezeitbudget offen geblieben.")
+        return report
+    finally:
+        _quiet_log.reset(log_token)
+
 
 def prompt_yes_no(msg: str) -> bool:
     while True:
@@ -2155,6 +2442,8 @@ def main():
 
     if status in (cp_model.OPTIMAL, cp_model.FEASIBLE):
         schedule = scheduler.extract_schedule(solver)
+        parked_count = sum(not row.get("Raum") for row in schedule)
+        print(f"Prüfungen im Parkplatz: {parked_count}")
         out_df = pd.DataFrame(schedule)
         out_file = "kolloquiumsplan.csv"
 

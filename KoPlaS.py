@@ -1,4 +1,4 @@
-Version = "1.2.10 (Build 74)"
+Version = "1.2.11 (Build 79)"
 
 import sys
 import os
@@ -14,10 +14,10 @@ from datetime import datetime, timedelta
 
 from PySide6.QtCore import (
     Qt, QAbstractTableModel, QModelIndex, QSize, QRectF, Signal, QObject, QMimeData, QByteArray,
-    QThread, QEvent, QTimer, QItemSelectionModel
+    QThread, QEvent, QTimer, QItemSelectionModel, Slot
 )
 from PySide6.QtGui import (
-    QKeySequence, QAction, QFont, QFontMetricsF, QColor, QPainter, QPen, QStandardItemModel, QStandardItem, QGuiApplication, QCursor
+    QKeySequence, QAction, QFont, QFontMetricsF, QColor, QPainter, QPen, QStandardItemModel, QStandardItem, QGuiApplication, QCursor, QIcon
 )
 from PySide6.QtWidgets import (
     QApplication, QMainWindow, QTableView, QWidget, QVBoxLayout, QHBoxLayout, QAbstractItemView, QAbstractItemDelegate,
@@ -25,7 +25,7 @@ from PySide6.QtWidgets import (
     QTimeEdit, QDateEdit, QFormLayout, QCheckBox, QPlainTextEdit, QStatusBar, QMenuBar,
     QSplitter, QStyledItemDelegate, QStyleOptionViewItem, QStyle, QHeaderView, QPushButton, QMenu, QTextEdit, QCompleter,
     QTableWidget, QTableWidgetItem,
-    QInputDialog, QListWidget, QListWidgetItem
+    QInputDialog, QListWidget, QListWidgetItem, QProgressBar, QToolBar, QToolButton
 )
 
 import re
@@ -46,6 +46,7 @@ WEEKS = [1, 2]
 
 PREFERRED_SLOT_WARNING = "Start nicht im 2. Slot"
 SUBJECT_QUOTA_WARNING = "Fachkontingent überschritten"
+STUDENT_GAP_WARNING = "geringer Schülerabstand"
 
 
 def has_subject_quota_warning(reasons):
@@ -1624,13 +1625,8 @@ class DataController(QObject):
         doc.save(out_docx)
         self.status(f"Report erstellt: {os.path.basename(out_docx)}")
 
-    # Solver – Hintergrundlauf (threaded)
-    def run_solver_background(self):
-        self.solver_feedback = {}
-        def log_cb(msg: str):
-            self.log(msg)  # Signal zur GUI
-
-        # Exams
+    def solver_inputs(self, c: ConstraintsSettings):
+        """Erstellt eine Momentaufnahme für Zuteilung oder Analyse."""
         k_exams: List[K.Exam] = []
         for x in self.exams:
             k_exams.append(K.Exam(
@@ -1638,24 +1634,16 @@ class DataController(QObject):
                 thema=x.Thema, pruefer=x.Pruefer, beisitzer=x.Beisitzer
             ))
 
-        rooms = self.settings.rooms or [""]
+        rooms = list(self.settings.rooms or [""])
         t = self.settings.time
         slots_per_day = {(w, d): t.n_slots for w in WEEKS for d in range(5)}
         timing_per_day = {(w, d): (t.start_time, t.slot_len_min, t.break_len_min) for w in WEEKS for d in range(5)}
         params = K.ScheduleParams(rooms=rooms, slots_per_day=slots_per_day, timing_per_day=timing_per_day)
 
-        c = self.settings.constraints
         una = {}
         for name, tokens in (c.unavailability or {}).items():
-            sset = set()
-            for tok in tokens:
-                w, d = self._parse_day_token(tok)
-                sset.add((w, d))
-            una[name] = sset
-        no_exam_days = set()
-        for tok in c.no_exam_days or []:
-            w, d = self._parse_day_token(tok)
-            no_exam_days.add((w, d))
+            una[name] = {K.parse_day_token(token) for token in tokens}
+        no_exam_days = {K.parse_day_token(token) for token in c.no_exam_days or []}
 
         cfg = K.ConstraintsConfig(
             hard_student_one_per_week=c.hard_student_one_per_week,
@@ -1677,14 +1665,21 @@ class DataController(QObject):
             ignore_empty_beisitzer=bool(getattr(c, "ignore_empty_beisitzer", True)),
         )
 
+        return k_exams, params, cfg, una, no_exam_days
+
+    # Solver – Hintergrundlauf (threaded)
+    def run_solver_background(self):
+        self.solver_feedback = {}
+        c = self.settings.constraints
+        inputs = self.solver_inputs(c)
         self._apply_solver_weights(c)
 
         old_verbose = getattr(K, "VERBOSE", True)
         old_cb = getattr(K, "LOG_CALLBACK", None)
         K.VERBOSE = True
-        K.LOG_CALLBACK = log_cb
+        K.LOG_CALLBACK = self.log
         try:
-            scheduler = K.ColloquiumScheduler(k_exams, params, cfg, una, no_exam_days)
+            scheduler = K.ColloquiumScheduler(*inputs)
             scheduler.log_detailed_feedback = False
             scheduler.report_start_wishes = False
             scheduler.add_basic_constraints()
@@ -1709,14 +1704,6 @@ class DataController(QObject):
             K.DAY_WEIGHT_BALANCE = int(c.DAY_WEIGHT_BALANCE)
         except Exception:
             pass
-
-    def _parse_day_token(self, token: str) -> Tuple[int, int]:
-        token = token.strip()
-        day = token[:2]
-        week = int(token[2:])
-        if day not in DAYS:
-            raise ValueError(f"Ungültiger Tag: {token}")
-        return week, DAYS.index(day)
 
     def report_error(self, title: str, e: Exception):
         msg = f"{title}: {e}\n{traceback.format_exc()}"
@@ -1930,7 +1917,7 @@ class DataController(QObject):
                     ):
                         od = (int(jt.Woche) - 1) * 7 + DAY_INDEX.get(jt.Tag, 0)
                         if abs(ord_it - od) < desired:
-                            mark(it.ExamIdx, "soft", "geringer Schülerabstand")
+                            mark(it.ExamIdx, "soft", STUDENT_GAP_WARNING)
                             break
 
         self.conflict_map = cmap
@@ -3001,6 +2988,87 @@ class SolverWorker(QObject):
         except Exception as e:
             self.error.emit(f"{e}\n{traceback.format_exc()}")
 
+
+class AnalysisWorker(QObject):
+    progress = Signal(int, str)
+    finished = Signal(object)
+
+    def __init__(self, inputs):
+        super().__init__()
+        self.inputs = inputs
+
+    @Slot()
+    def run(self):
+        try:
+            report = K.analyze_feasibility(*self.inputs, progress=self.progress.emit)
+        except Exception as error:
+            report = {"summary": "Die Analyse wurde durch einen Fehler beendet.",
+                      "findings": [str(error) or type(error).__name__]}
+        self.finished.emit(report)
+
+
+class AnalysisDialog(QDialog):
+    def __init__(self, parent, inputs):
+        super().__init__(parent)
+        self.setWindowTitle("Machbarkeitsanalyse")
+        self.resize(540, 340)
+        layout = QVBoxLayout(self)
+        self.phase = QLabel("0 % · Analyse wird gestartet", self)
+        self.phase.setWordWrap(True)
+        self.phase.setTextFormat(Qt.PlainText)
+        layout.addWidget(self.phase)
+        self.progress = QProgressBar(self)
+        self.progress.setRange(0, 100)
+        self.progress.setValue(0)
+        self.progress.setTextVisible(False)
+        layout.addWidget(self.progress)
+        self.details = QPlainTextEdit(self)
+        self.details.setReadOnly(True)
+        layout.addWidget(self.details)
+        self.buttons = QDialogButtonBox(QDialogButtonBox.Close, self)
+        self.buttons.setEnabled(False)
+        self.buttons.rejected.connect(self.reject)
+        layout.addWidget(self.buttons)
+
+        self.thread = QThread(self)
+        self.worker = AnalysisWorker(inputs)
+        self.worker.moveToThread(self.thread)
+        self.thread.started.connect(self.worker.run)
+        self.worker.progress.connect(self._progress_changed)
+        self.worker.finished.connect(self._show_result)
+        self.worker.finished.connect(self.thread.quit)
+        self.thread.finished.connect(self.worker.deleteLater)
+        self.thread.finished.connect(self._enable_close)
+        self.thread.start()
+
+    @Slot(int, str)
+    def _progress_changed(self, percent, phase):
+        self.progress.setValue(percent)
+        self.phase.setText(f"{percent} % · {phase}")
+
+    @Slot(object)
+    def _show_result(self, report):
+        self.progress.setValue(100)
+        self.progress.setTextVisible(True)
+        self.phase.setText(report["summary"])
+        sections = []
+        for key, title in (("findings", "Engpässe und Hinweise"), ("suggestions", "Vorschläge")):
+            if report.get(key):
+                sections.append(title + "\n" + "\n".join(f"• {line}" for line in report[key]))
+        self.details.setPlainText("\n\n".join(sections))
+        self.details.setVisible(bool(sections))
+        if not sections:
+            self.resize(self.width(), self.sizeHint().height())
+
+    @Slot()
+    def _enable_close(self):
+        self.buttons.setEnabled(True)
+
+    def reject(self):
+        if not self.thread.isRunning():
+            super().reject()
+
+
 class ExportPlanOptionsDialog(QDialog):
         def __init__(self, parent=None, settings=None):
             super().__init__(parent)
@@ -3395,23 +3463,19 @@ class MainWindow(QMainWindow):
         self._update_undo_redo_actions()
 
         settings_menu = menubar.addMenu("Einstellungen")
-        # Untermenü: Ausschüsse
-        committees_menu = settings_menu.addMenu("Ausschüsse")
+        import_menu = settings_menu.addMenu("Datenimport")
         act_import_exams = QAction("Prüfungen importieren", self); act_import_exams.triggered.connect(self.on_import)
-        act_assign_committees = QAction("Ausschüsse besetzen", self); act_assign_committees.triggered.connect(self.on_committees)
-        committees_menu.addAction(act_import_exams)
-        committees_menu.addAction(act_assign_committees)
-        # Untermenü: Lehrkräfte
-        teachers_menu = settings_menu.addMenu("Lehrkräfte")
-        act_teachers_import = QAction("Lehrkräfte importieren", self); act_teachers_import.triggered.connect(self.on_teachers_import)
         act_courses_import = QAction("Oberstufenkurse importieren", self); act_courses_import.triggered.connect(self.on_courses_import)
+        act_teachers_import = QAction("Lehrkräfte importieren", self); act_teachers_import.triggered.connect(self.on_teachers_import)
+        import_menu.addActions([act_import_exams, act_courses_import, act_teachers_import])
+
+        act_assign_committees = QAction("Ausschüsse besetzen", self); act_assign_committees.triggered.connect(self.on_committees)
+        settings_menu.addAction(act_assign_committees)
+
+        teachers_menu = settings_menu.addMenu("Lehrkräfte")
         act_teachers_load = QAction("Lehrkräftebelastung", self); act_teachers_load.triggered.connect(self.on_teachers)
         act_workload_params = QAction("Belastungsparameter", self); act_workload_params.triggered.connect(self.on_workload_params)
-
-        teachers_menu.addAction(act_teachers_import)
-        teachers_menu.addAction(act_courses_import)
-        teachers_menu.addAction(act_teachers_load)
-        teachers_menu.addAction(act_workload_params)
+        teachers_menu.addActions([act_teachers_load, act_workload_params])
 
         # übrige Einstellungen
         act_rooms = QAction("Räume", self); act_rooms.triggered.connect(self.on_rooms)
@@ -3430,6 +3494,53 @@ class MainWindow(QMainWindow):
         act_feedback = QAction("Feedback senden", self); act_feedback.triggered.connect(self.menu_send_feedback)
         help_menu.addAction(act_info)
         help_menu.addAction(act_feedback)
+
+        self._build_toolbar((
+            ((act_open, "document-open", QStyle.SP_DialogOpenButton),
+             (act_save, "document-save", QStyle.SP_DialogSaveButton)),
+            ((import_menu, "document-import", QStyle.SP_ArrowDown),
+             (act_assign_committees, "system-users", QStyle.SP_FileDialogListView)),
+            ((self.act_undo, "edit-undo", QStyle.SP_ArrowBack),
+             (self.act_redo, "edit-redo", QStyle.SP_ArrowForward),
+             (self.act_search, "edit-find", QStyle.SP_FileDialogContentsView)),
+            ((act_rooms, "folder", QStyle.SP_DirIcon),
+             (act_time, "appointment-new", QStyle.SP_BrowserReload),
+             (act_constraints, "preferences-system", QStyle.SP_FileDialogDetailedView)),
+            ((act_assign, "media-playback-start", QStyle.SP_MediaPlay),
+             (act_errors, "text-x-generic", QStyle.SP_FileIcon)),
+            ((export_menu, "document-export", QStyle.SP_ArrowUp),),
+        ))
+
+    def _build_toolbar(self, groups):
+        toolbar = QToolBar("Schnellzugriff", self)
+        toolbar.setObjectName("quickAccessToolbar")
+        toolbar.setMovable(False)
+        toolbar.setFloatable(False)
+        toolbar.setIconSize(QSize(22, 22))
+        toolbar.setToolButtonStyle(Qt.ToolButtonIconOnly)
+        toolbar.setStyleSheet(
+            "QToolBar#quickAccessToolbar::separator { width: 1px; margin: 5px 6px; background: palette(mid); }"
+        )
+        self.addToolBar(Qt.TopToolBarArea, toolbar)
+
+        for index, group in enumerate(groups):
+            if index:
+                toolbar.addSeparator()
+            for item, icon_name, fallback in group:
+                icon = QIcon.fromTheme(icon_name, self.style().standardIcon(fallback))
+                if isinstance(item, QMenu):
+                    button = QToolButton(toolbar)
+                    button.setAutoRaise(True)
+                    button.setIconSize(toolbar.iconSize())
+                    button.setIcon(icon)
+                    button.setText(item.title())
+                    button.setToolTip(item.title())
+                    button.setMenu(item)
+                    button.setPopupMode(QToolButton.InstantPopup)
+                    toolbar.addWidget(button)
+                else:
+                    item.setIcon(icon)
+                    toolbar.addAction(item)
 
     # Menü-Handler
     def _solver_is_running(self) -> bool:
@@ -4053,7 +4164,8 @@ class MainWindow(QMainWindow):
             self._apply_after_undo_redo(cmd.label())
 
     def on_constraints(self):
-        dlg = ConstraintsDialog(self, self.dc.settings.constraints, self.dc.settings.time.n_slots)
+        dlg = ConstraintsDialog(self, self.dc.settings.constraints, self.dc.settings.time.n_slots,
+                                on_analyze=self._run_analysis)
         if dlg.exec() == QDialog.Accepted:
             old_c = self.dc.settings.constraints
             new_c = dlg.settings
@@ -4078,6 +4190,20 @@ class MainWindow(QMainWindow):
                     self.dc.mark_dirty_and_emit()
             except Exception:
                 self.dc.mark_dirty_and_emit()
+
+    def _run_analysis(self, parent, constraints):
+        if self._solver_is_running():
+            QMessageBox.information(parent, "Solver läuft",
+                                    "Die Analyse ist nach Abschluss der laufenden Zuteilung verfügbar.")
+            return
+        try:
+            inputs = self.dc.solver_inputs(constraints)
+        except ValueError as error:
+            QMessageBox.warning(parent, "Ungültige Bedingungen", str(error))
+            return
+        dialog = AnalysisDialog(parent, inputs)
+        dialog.exec()
+        dialog.deleteLater()
 
     def on_assign(self):
         if not self.dc.exams:
@@ -4202,18 +4328,19 @@ class MainWindow(QMainWindow):
         self.dc._dirty = True
         # Zählung nach Solverlauf aktualisieren
         self._update_day_counts_label()
-        # Die Live-Prüfung bewertet den tatsächlich übernommenen Raumplan und
-        # weitere GUI-Regeln; Abweichungen ergänzen den CP-Zeitmodellbericht.
+        # Schülerabstände stehen bereits im Zeitmodellbericht, Fachkontingente
+        # in der Auswertung des übernommenen Plans.
         live_issues = []
         for item in self.dc.schedule:
             level, reasons = self.dc.conflict_map.get(item.ExamIdx, (None, []))
             if level == "soft" and PREFERRED_SLOT_WARNING in reasons and not has_subject_quota_warning(reasons):
                 report.setdefault("wishes", []).append(
-                    f"Startwunsch: Prüfung #{item.ExamIdx}, {item.Tag}{item.Woche}, Raum {item.Raum}: "
-                    f"Beginn in Slot {item.SlotIndex + 1} statt Slot 2."
+                    f"Startwunsch für {item.Schueler} ({item.Fach}) am {item.Tag}{item.Woche} "
+                    f"in Raum {item.Raum}. Beginn in Slot {item.SlotIndex + 1} statt Slot 2."
                 )
             other_reasons = [reason for reason in reasons
-                             if reason != PREFERRED_SLOT_WARNING and not reason.startswith(SUBJECT_QUOTA_WARNING)]
+                             if reason not in (PREFERRED_SLOT_WARNING, STUDENT_GAP_WARNING)
+                             and not reason.startswith(SUBJECT_QUOTA_WARNING)]
             if level in ("hard", "soft") and other_reasons:
                 live_issues.append(f"Prüfung #{item.ExamIdx}: {'harte Regel' if level == 'hard' else 'Wunsch'}: "
                                    + "; ".join(other_reasons))
@@ -5064,7 +5191,7 @@ class TimeDialog(QDialog):
         self.t = t
         form = QFormLayout()
         self.spin_slots = QSpinBox()
-        self.spin_slots.setRange(0, 50)
+        self.spin_slots.setRange(0, K.MAX_SLOTS_PER_DAY)
         self.spin_slots.setValue(t.n_slots)
 
         self.time_start = QTimeEdit()
@@ -5125,11 +5252,12 @@ class TimeDialog(QDialog):
         return t
 
 class ConstraintsDialog(QDialog):
-    def __init__(self, parent, c: ConstraintsSettings, n_slots: int):
+    def __init__(self, parent, c: ConstraintsSettings, n_slots: int, *, on_analyze=None):
         super().__init__(parent)
         self.setWindowTitle("Bedingungen")
         self.c = c
         self.settings = c
+        self._on_analyze = on_analyze
         layout = QVBoxLayout(self)
         form = QFormLayout()
 
@@ -5231,6 +5359,10 @@ class ConstraintsDialog(QDialog):
 
         layout.addLayout(form)
         box = QDialogButtonBox(QDialogButtonBox.Ok | QDialogButtonBox.Cancel)
+        if on_analyze is not None:
+            analysis = box.addButton("Analyse", QDialogButtonBox.ActionRole)
+            analysis.setAutoDefault(False)
+            analysis.clicked.connect(self._analyze)
         box.accepted.connect(self.accept)
         box.rejected.connect(self.reject)
         layout.addWidget(box)
@@ -5274,9 +5406,17 @@ class ConstraintsDialog(QDialog):
         try:
             self.settings = self.apply()
         except ValueError as exc:
-            QMessageBox.warning(self, "Ungültige Obergrenze", str(exc))
+            QMessageBox.warning(self, "Ungültige Bedingungen", str(exc))
             return
         super().accept()
+
+    def _analyze(self):
+        try:
+            constraints = self.apply()
+        except ValueError as error:
+            QMessageBox.warning(self, "Ungültige Bedingungen", str(error))
+            return
+        self._on_analyze(self, constraints)
 
     def apply(self) -> ConstraintsSettings:
         c = ConstraintsSettings()
@@ -5286,11 +5426,13 @@ class ConstraintsDialog(QDialog):
         c.hard_unavailability = self.cb_unav.isChecked()
         if c.hard_unavailability:
             unav = {}
-            for line in self.edit_unav.toPlainText().splitlines():
+            for number, line in enumerate(self.edit_unav.toPlainText().splitlines(), 1):
                 line = line.strip()
-                if not line or ":" not in line:
+                if not line:
                     continue
-                name, tokens = line.split(":", 1)
+                name, separator, tokens = line.partition(":")
+                if not separator or not name.strip():
+                    raise ValueError(f"Abwesenheiten, Zeile {number}: Erwartet wird „Kürzel: Mo1, Di2“.")
                 tok_list = [t.strip() for t in tokens.split(",") if t.strip()]
                 unav[name.strip()] = tok_list
             c.unavailability = unav
@@ -6728,13 +6870,13 @@ def install_live_preview() -> None:
         # posted into the main planning view, including its room MIP results.
         session = preview_sessions.get(id(scheduler))
         solution_number = session["state"]["solution_number"] if session is not None else "?"
-        _log_mip_status(f"Start Raumvergabe und Nachoptimierung für Endlösung #{solution_number}")
+        _log_mip_status(f"Start Raumvergabe und Nachoptimierung für finale Lösung #{solution_number}")
         try:
             rows = original_extract_schedule(scheduler, solver)
         except Exception as exc:
-            _log_mip_status(f"Raumvergabe für Endlösung #{solution_number} fehlgeschlagen: {exc}")
+            _log_mip_status(f"Raumvergabe für finale Lösung #{solution_number} fehlgeschlagen: {exc}")
             raise
-        _log_mip_status(f"Ende Raumvergabe und Nachoptimierung für Endlösung #{solution_number}")
+        _log_mip_status(f"Ende Raumvergabe und Nachoptimierung für finale Lösung #{solution_number}")
         if session is not None and rows and all(row.get("Raum") for row in rows):
             solution_number = session["state"]["solution_number"]
             bridge.snapshot_ready.emit({
@@ -6745,7 +6887,7 @@ def install_live_preview() -> None:
                 "is_final": True,
             })
             bridge.callback_log.emit(
-                f"Live-Plan: finale Hauptfenster-Lösung #{solution_number} übernommen."
+                f"Live-Plan: finale Lösung #{solution_number} übernommen."
             )
         return rows
 
