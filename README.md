@@ -57,8 +57,8 @@ python -m pip install PySide6 pandas ortools python-docx openpyxl
 
 | Datei | Aufgabe |
 | --- | --- |
-| `KoPlaS.py` (1.2.11 Build 79) | Grafische Desktop-Anwendung, Datenverwaltung, interaktive Planung und Exportsteuerung |
-| `kolloPlaner.py` (0.2 Build 27) | Solver-Logik für die Zeit- und Raumplanung mit CP-SAT und MIP |
+| `KoPlaS.py` (1.2.11 Build 80) | Grafische Desktop-Anwendung, Datenverwaltung, interaktive Planung und Exportsteuerung |
+| `kolloPlaner.py` (0.2 Build 28) | Solver-Logik für die Zeit- und Raumplanung mit CP-SAT und MIP |
 | `import_asv.py` (0.1 Build 6) | Einlesen und Umformen von ASV-CSV-Daten für den Import in den Planungsablauf |
 | `export.py` (0.1 Build 14) | Erzeugung der Word-Pläne und Excel-Tabellen |
 | `report.py` (0.3 Build 9) | Erstellung des Word-Statistik- und Belastungsreports |
