@@ -1,4 +1,4 @@
-Version = "1.2.11 (Build 79)"
+Version = "1.2.11 (Build 80)"
 
 import sys
 import os
@@ -6450,7 +6450,7 @@ class SlotBoundaryDelegate(QStyledItemDelegate):
 
 
 def _log_mip_status(message: str) -> None:
-    bridge.callback_log.emit(f"[{time.strftime('%H:%M:%S')}] [MIP] {message}")
+    bridge.callback_log.emit(f"[{time.strftime('%H:%M:%S')}] {message}")
 
 
 class LiveLogWindow(QDialog):
@@ -6484,6 +6484,7 @@ class LiveLogWindow(QDialog):
         plan_layout.setContentsMargins(0, 0, 0, 0)
         plan_layout.setSpacing(2)
         plan_layout.addWidget(self.plan_label)
+        self.plan_label.hide()
         self.plan_view = QTableWidget(self)
         self.plan_view.setEditTriggers(QAbstractItemView.NoEditTriggers)
         self.plan_view.setSelectionMode(QAbstractItemView.NoSelection)
@@ -6517,7 +6518,7 @@ class LiveLogWindow(QDialog):
         status_layout = QVBoxLayout(status_panel)
         status_layout.setContentsMargins(0, 0, 0, 0)
         status_layout.setSpacing(2)
-        status_layout.addWidget(QLabel("Solver- und Anwendungsprotokoll"))
+        status_layout.addWidget(QLabel("Solverprotokoll"))
         self.text = QPlainTextEdit(status_panel)
         self.text.setReadOnly(True)
         self._has_solver_output = False
@@ -6682,7 +6683,7 @@ class LiveLogWindow(QDialog):
         self._cell_exam_ids = dict(exam_ids)
         self.visible_blocks = len(occupied)
         self._clear_released_slots()
-        prefix = "Endplan" if update.get("is_final") else "Live-Plan"
+        prefix = "finaler Plan" if update.get("is_final") else "aktueller Plan"
         self.plan_label.setText(f"{prefix} · Lösung #{number} · {len(occupied)} belegte Slots")
 
     def _clear_released_slots(self) -> None:
@@ -6719,7 +6720,7 @@ class LiveLogWindow(QDialog):
             return
         number = update.get("solution_number", "?")
         suffix = " · MIP-Zwischenplan wird berechnet" if update.get("mip_pending") else ""
-        self.plan_label.setText(f"Letzter vollständiger Live-Plan bleibt sichtbar · CP-SAT-Lösung #{number}{suffix}")
+        self.plan_label.setText(f"aktuelle CP-SAT-Lösung #{number}{suffix}")
 
 
 def _snapshot_from_callback(callback: Any, scheduler: Any) -> List[Dict[str, Any]]:
@@ -6887,7 +6888,7 @@ def install_live_preview() -> None:
                 "is_final": True,
             })
             bridge.callback_log.emit(
-                f"Live-Plan: finale Lösung #{solution_number} übernommen."
+                f"finaler Plan: Lösung #{solution_number} übernommen."
             )
         return rows
 

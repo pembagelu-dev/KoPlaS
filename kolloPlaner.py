@@ -1,4 +1,4 @@
-Version = "0.2 (Build 27)"
+Version = "0.2 (Build 28)"
 
 import sys
 import pandas as pd
@@ -263,14 +263,14 @@ class ColloquiumScheduler:
         # pro (Lehrer, (w,d)) -> belegte Slots (lokale Slot-Indexierung innerhalb des Tages)
         self._teacher_day_struct: Dict[Tuple[str, int, int], Dict[str, List]] = {}
 
-        vprint("[Init] Prüfungen:", len(self.exams),
+        vprint("Prüfungen:", len(self.exams),
                "| Slots gesamt:", len(self.all_slots),
                "| Erlaubte Tage:", len({(w, d) for (w, d, _) in self.all_slots}))
         if self.no_exam_days:
-            vprint("[Init] Tage ohne Prüfung:", ", ".join(f"{DAYS[d]}{w}" for (w, d) in sorted(self.no_exam_days)))
+            vprint("Tage ohne Prüfung:", ", ".join(f"{DAYS[d]}{w}" for (w, d) in sorted(self.no_exam_days)))
         try:
             if getattr(self.config, "ignore_empty_beisitzer", False):
-                vprint("[Init] Hinweis: Leere Beisitzer werden ignoriert")
+                vprint("Hinweis: Leere Beisitzer werden ignoriert")
         except Exception:
             pass
 
@@ -297,7 +297,7 @@ class ColloquiumScheduler:
                 self._teacher_day_struct[(teacher, w, d)] = {"b": b}
 
     def add_basic_constraints(self):
-        vprint("[Constraints] Grundregeln werden vorbereitet ")
+        vprint("Grundregeln werden vorbereitet ")
         num_slots = len(self.all_slots)
         # Jede Prüfung genau einmal
         for e in self.exams:
@@ -313,7 +313,7 @@ class ColloquiumScheduler:
             if not self.config.ignore_empty_beisitzer or (e.beisitzer and e.beisitzer.strip() != ""):
                 beisitzer[e.beisitzer].append(e)
 
-        vprint("[Constraints] Erkannte Konfliktgruppen:",
+        vprint("Erkannte Konfliktgruppen:",
                f"Schüler: {sum(1 for v in students.values() if len(v) > 1)},",
                f"Prüfer: {sum(1 for v in pruefer.values() if len(v) > 1)},",
                f"Beisitzer: {sum(1 for v in beisitzer.values() if len(v) > 1)}")
@@ -333,7 +333,7 @@ class ColloquiumScheduler:
             if not self.config.ignore_empty_beisitzer or (e.beisitzer and e.beisitzer.strip() != ""):
                 role_union[e.beisitzer].append(e)
 
-        vprint("[Constraints] Personen mit mehreren Rollen am selben Tag (potenziell kritisch):",
+        vprint("Personen mit mehreren Rollen am selben Tag (potenziell kritisch):",
                sum(1 for v in role_union.values() if len(v) > 1))
         for _, exs in role_union.items():
             self._check_analysis_deadline()
@@ -375,9 +375,9 @@ class ColloquiumScheduler:
                 # Duplikate entfernen und sortieren
                 uniq = sorted(set(perm_pairs_list))
                 formatted = ", ".join([f"({p},{b})" for (p, b) in uniq])
-                vprint(f"[Constraints] Paare mit wechselseitigen Rollen (besonders zu beachten): {perm_pairs} -> {formatted}")
+                vprint(f"Paare mit wechselseitigen Rollen (besonders zu beachten): {perm_pairs} -> {formatted}")
             except Exception:
-                vprint(f"[Constraints] Paare mit wechselseitigen Rollen (besonders zu beachten): {perm_pairs}")
+                vprint(f"Paare mit wechselseitigen Rollen (besonders zu beachten): {perm_pairs}")
         
         #Kapazitätsgrenze je globalem Slot: nicht mehr Prüfungen parallel als Räume vorhanden
         R = len(self.params.rooms) if getattr(self.params, "rooms", None) else 0
@@ -392,7 +392,7 @@ class ColloquiumScheduler:
             self._require_subject_rooms = self.model.NewBoolVar("fachreine_raumplanung")
             self._add_subject_room_day_constraints(R)
         
-        vprint("[Constraints] Grundregeln sind gesetzt.")
+        vprint("Grundregeln sind gesetzt.")
 
     def _add_subject_room_day_constraints(self, room_count):
         by_subject = defaultdict(list)
@@ -426,9 +426,9 @@ class ColloquiumScheduler:
         return model
 
     def add_hard_constraints(self):
-        vprint("[Constraints] Harte Regeln werden angewendet ")
-        vprint("[Constraints] Einstellungen:",
-               f"pro Schüler/Woche genau 1: {self.config.hard_student_one_per_week},",
+        vprint("Harte Regeln werden angewendet ")
+        vprint("Einstellungen:",
+               f"pro Schüler/Woche nur 1 Prüfung: {self.config.hard_student_one_per_week},",
                f"Kopplung: {self.config.hard_grouping_enabled} (Größe={self.config.grouping_block_size}),",
                f"Abwesenheiten: {self.config.hard_unavailability},",
                f"Abstand Schüler (Tage): {self.config.hard_min_gap_days_same_student},",
@@ -625,10 +625,10 @@ class ColloquiumScheduler:
                     # Harte Lückenvermeidung
                     self.model.Add(b[s] == 1).OnlyEnforceIf(both)
 
-        vprint("[Constraints] Harte Regeln sind gesetzt.")
+        vprint("Harte Regeln sind gesetzt.")
 
     def add_soft_constraints(self):
-        vprint("[Constraints] Weiche Ziele werden berücksichtigt ")
+        vprint("Weiche Ziele werden berücksichtigt ")
         before_terms = len(self.soft_terms)
 
         # 1) Gewünschter Abstand d Tage (weich)
@@ -802,7 +802,7 @@ class ColloquiumScheduler:
                     self._subject_quota_terms[gslot].append(excess)
 
         added_terms = len(self.soft_terms) - before_terms
-        vprint(f"[Constraints] Weiche Ziele ergänzt (+{added_terms}).")
+        vprint(f"Weiche Ziele ergänzt (+{added_terms}).")
 
     def _available_days(self, exam):
         """Tatsächliche Tagesdomäne einer Prüfung, nach Sperren und Abwesenheiten."""
@@ -1375,9 +1375,7 @@ class ColloquiumScheduler:
         report = self.feedback
         report.update(status=status_to_str(status), findings=[], suggestions=[], wishes=[], room_notes=[])
         if status in (cp_model.FEASIBLE, cp_model.OPTIMAL):
-            report["summary"] = ("Gültiger Zeitplan gefunden; alle im Zeitmodell erzwungenen harten Regeln eingehalten. "
-                                 + ("Gewichtete Ziele optimal für dieses Modell." if status == cp_model.OPTIMAL
-                                    else "Die bestmögliche Qualität ist noch nicht nachgewiesen."))
+            report["summary"] = ("Gültiger Zeitplan gefunden; alle im Zeitmodell erzwungenen harten Regeln eingehalten.")
             assigned = {e.idx: next(self.all_slots[g] for g in range(len(self.all_slots))
                                    if solver.BooleanValue(self.x[e.idx, g])) for e in self.exams}
             report["wishes"] = self._solution_wishes(assigned)
@@ -1386,7 +1384,7 @@ class ColloquiumScheduler:
                                             "Prüfungen ohne regelkonformen Raum kommen auf den Parkplatz.")
             report["findings"].extend(self._ungrouped_findings())
         elif status == cp_model.INFEASIBLE:
-            report["summary"] = "Mit den aktuellen Daten und harten Regeln ist kein Zeitplan möglich (nachgewiesen)."
+            report["summary"] = "Mit den aktuellen Daten und harten Regeln ist kein Zeitplan möglich."
             report["findings"] = self._infeasibility_findings()
             if not report["findings"]:
                 report["findings"].append("Keine einzelne Engstelle erkannt; Regelkombinationen wurden geprüft. "
@@ -1399,10 +1397,10 @@ class ColloquiumScheduler:
                 report["suggestions"].append("Beheben Sie zuerst die genannten Engstellen. "
                                              "Weitere Konflikte können bestehen bleiben.")
         elif status == cp_model.MODEL_INVALID:
-            report["summary"] = "Das Solvermodell ist ungültig; dies ist kein Nachweis unlösbarer Prüfungsdaten."
+            report["summary"] = "Das Solvermodell ist ungültig."
             report["findings"].append(self.model.Validate() or solver.ResponseStats())
         else:
-            report["summary"] = "Innerhalb der Rechenzeit wurde kein Plan gefunden; Unlösbarkeit ist nicht nachgewiesen."
+            report["summary"] = "Innerhalb der Rechenzeit wurde kein Plan gefunden."
             report["suggestions"].append("Erhöhen Sie die CP-Rechenzeit (Einstellungen → Bedingungen).")
         vprint(format_feedback(report) if self.log_detailed_feedback else report["summary"])
         return solver, status
@@ -1429,7 +1427,7 @@ class ColloquiumScheduler:
             return cp_model.UNKNOWN, {exam.idx: None for exam, _ in day_exams}
         solve_deadline = time.monotonic() + time_limit
         # --- Diagnose: Eingang ---
-        vprint(f"[MIP] Start Raumvergabe für {DAYS[d]} (Woche {w}) | Prüfungen an Tag: {len(day_exams)} | Räume: {len(self.params.rooms)}")
+        vprint(f"Start Raumvergabe für {DAYS[d]} (Woche {w}) | Prüfungen an Tag: {len(day_exams)} | Räume: {len(self.params.rooms)}")
         # Zeige parallele Prüfungen pro Slot
         _par_by_slot = defaultdict(int)
         for _e, s_local in day_exams:
@@ -1483,13 +1481,13 @@ class ColloquiumScheduler:
 
         # --- Diagnose: Cluster-Überblick ---
         try:
-            vprint(f"[MIP] Cluster gesamt: {K} | Slots an Tag: {len(local_slots)}")
+            vprint(f"Cluster gesamt: {K} | Slots an Tag: {len(local_slots)}")
             # Sortierte Slot-Liste für reproduzierbare Ausgabe
             _sorted_slots = sorted(local_slots)
             for s in _sorted_slots:
                 c_cnt = len(slot_clusters[s])
                 par_cnt = _par_by_slot.get(s, 0)
-                vprint(f"[MIP]  Slot {s:02d}: parallel Prüfungen={par_cnt}, aktive Cluster={c_cnt}")
+                vprint(f"Slot {s:02d}: parallel Prüfungen={par_cnt}, aktive Cluster={c_cnt}")
         except Exception:
             pass
 
@@ -1511,8 +1509,8 @@ class ColloquiumScheduler:
                         over_slots.append((s, c_cnt, _par_by_slot.get(s, 0)))
                 if over_slots:
                     msg = "; ".join([f"s={s} (Cluster={c_cnt} > Räume={R}, Prüfungen={par})" for (s, c_cnt, par) in over_slots])
-                    vprint(f"[MIP][Warn] Cluster-basierte Kapazität übersteigt Räume: {msg}")
-                    vprint("[MIP][Hinweis] Prüfen Sie die Raumkonstanz der Ausschüsse und Themenblöcke.")
+                    vprint(f"Cluster-basierte Kapazität übersteigt Räume: {msg}")
+                    vprint("Prüfen Sie die Raumkonstanz der Ausschüsse und Themenblöcke.")
             except Exception:
                 pass
 
@@ -1666,14 +1664,13 @@ class ColloquiumScheduler:
             try:
                 peak_clusters = max((len(slot_clusters[s]) for s in local_slots), default=0)
                 peak_parallel = max((_par_by_slot.get(s, 0) for s in local_slots), default=0)
-                vprint(f"[MIP][Diag] Peak: aktive Cluster={peak_clusters}, parallele Prüfungen={peak_parallel}, Räume={R}")
+                vprint(f"Peak: aktive Cluster={peak_clusters}, parallele Prüfungen={peak_parallel}, Räume={R}")
             except Exception:
                 pass
         elif status in (cp_model.OPTIMAL, cp_model.FEASIBLE):
             vprint(f"Raumvergabe für {DAYS[d]} (Woche {w}): Räume wurden passend verteilt.")
             if status == cp_model.FEASIBLE and not refine:
-                self.feedback["room_notes"].append(f"{DAYS[d]}{w}: gültige Raumzuweisung gefunden; "
-                                                    "beste Raumqualität innerhalb der Rechenzeit nicht nachgewiesen.")
+                self.feedback["room_notes"].append(f"{DAYS[d]}{w}: gültige Raumzuweisung gefunden.")
 
         assign: Dict[int, Optional[str]] = {}
         if status in (cp_model.OPTIMAL, cp_model.FEASIBLE) and not impossible:

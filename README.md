@@ -72,10 +72,11 @@ python -m pip install PySide6 pandas ortools python-docx openpyxl
 
 ## Version und Änderungshistorie
 
-**Aktuelle Version 1.2.11 (Build 79) · Solver 0.2 (Build 27)**
+**Aktuelle Version 1.2.11 (Build 80) · Solver 0.2 (Build 28)**
 
 ### Version 1.2.11
 
+- kleinere Anpassungen an der Text- und Informationsausgabe
 - Die Solver-Endmeldung führt geringe Schülerabstände einmal auf. Startwünsche nennen Schülername und Fach.
 - Die Raumdetails nennen die Gründe für fehlende Raumzuweisungen. Die Kommandozeile gibt die Parkplatzanzahl aus.
 
