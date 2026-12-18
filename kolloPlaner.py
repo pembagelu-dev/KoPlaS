@@ -1,4 +1,4 @@
-Version = "0.2 (Build 28)"
+Version = "0.2 (Build 29)"
 
 import sys
 import pandas as pd
@@ -1207,7 +1207,7 @@ class ColloquiumScheduler:
                               "statt direkt benachbarter Zeitplätze.")
         return wishes
 
-    def solve(self, time_limit_sec: Optional[int] = 60):
+    def solve(self, time_limit_sec: Optional[int] = 60, *, on_solution=None):
         vprint("Solver gestartet")
         self._refinement_time_budget = REFINEMENT_BUDGET_SHARE * (time_limit_sec or 60)
         quota_terms = [term for terms in self._subject_quota_terms.values() for term in terms]
@@ -1243,6 +1243,8 @@ class ColloquiumScheduler:
             def OnSolutionCallback(self):
                 import time
                 self.solution_count += 1
+                if on_solution is not None:
+                    on_solution(self, self.solution_count)
                 now = time.time()
                 elapsed = now - self.start
 
@@ -2121,7 +2123,7 @@ class ColloquiumScheduler:
         sections = [p for i, p in enumerate(examiners) if i == 0 or p != examiners[i - 1]]
         return max(0, len(run) - 1) if len(sections) == len(set(sections)) else None
 
-    def extract_schedule(self, solver: cp_model.CpSolver) -> List[Dict]:
+    def extract_schedule(self, solver: cp_model.CpSolver, *, room_progress=None) -> List[Dict]:
         e_to_gslot = self._selected_slots(solver)
 
         per_day: Dict[Tuple[int, int], List[Tuple[Exam, int]]] = defaultdict(list)
@@ -2133,11 +2135,11 @@ class ColloquiumScheduler:
             per_day[(w, d)].append((e, s))
 
         e_to_room = {}
-        for (w, d), lst in per_day.items():
-            if not lst:
-                continue
+        for day_number, ((w, d), lst) in enumerate(per_day.items(), 1):
             day_mapping = self.assign_rooms_for_day_mip(lst, w, d)
             e_to_room.update(day_mapping)
+            if room_progress is not None:
+                room_progress(day_number, len(per_day))
 
         refined_slots, e_to_room = self._refine_schedule(e_to_gslot, e_to_room)
         if refined_slots != e_to_gslot:

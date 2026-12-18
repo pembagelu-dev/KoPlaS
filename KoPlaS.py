@@ -1,4 +1,4 @@
-Version = "1.2.11 (Build 80)"
+Version = "1.2.11 (Build 81)"
 
 import sys
 import os
@@ -1682,11 +1682,22 @@ class DataController(QObject):
             scheduler = K.ColloquiumScheduler(*inputs)
             scheduler.log_detailed_feedback = False
             scheduler.report_start_wishes = False
+            bridge.preparing.emit(1)
             scheduler.add_basic_constraints()
+            bridge.preparing.emit(2)
             scheduler.add_hard_constraints()
+            bridge.preparing.emit(4)
             scheduler.add_soft_constraints()
-            solver, status = scheduler.solve(time_limit_sec=int(c.cp_time_limit_sec))
-            schedule_rows = scheduler.extract_schedule(solver) if status in (K.cp_model.OPTIMAL, K.cp_model.FEASIBLE) else []
+            limit = int(c.cp_time_limit_sec)
+            preview = RoomPreviewDispatcher(scheduler)
+            bridge.search_started.emit(time.monotonic(), limit)
+            try:
+                solver, status = scheduler.solve(time_limit_sec=limit, on_solution=preview.on_solution)
+            finally:
+                preview.shutdown(wait=False)
+            schedule_rows = []
+            if status in K.SOLUTION_STATUSES:
+                schedule_rows = preview.extract_final_plan(solver)
             self.solver_feedback = scheduler.feedback
         finally:
             K.LOG_CALLBACK = old_cb
@@ -3334,7 +3345,7 @@ class MainWindow(QMainWindow):
         self.dc.dataChanged.connect(self._update_day_counts_label)
 
         # Log-Fenster
-        self.logWin = LogWindow(self, self.dc)
+        self.logWin = LiveLogWindow(self, self.dc)
 
         # Drag-Hover-Repaint drosseln (~30 FPS)
         self.rightView.viewport().setAttribute(Qt.WA_Hover, True)
@@ -4258,6 +4269,7 @@ class MainWindow(QMainWindow):
             )
             return
 
+        self.logWin.prepare_for_solver(clear_previous_log=True)
         self.logWin.show()
         self.dc.status("Solver gestartet...")
 
@@ -4273,6 +4285,8 @@ class MainWindow(QMainWindow):
         # Thread beenden/aufräumen
         self.worker.finished.connect(self.thread.quit)
         self.worker.finished.connect(self.worker.deleteLater)
+        self.worker.error.connect(self.thread.quit)
+        self.worker.error.connect(self.worker.deleteLater)
         self.thread.finished.connect(self.thread.deleteLater)
 
         self.thread.start()
@@ -4281,6 +4295,7 @@ class MainWindow(QMainWindow):
         self._solver_pending = False
         report = getattr(self.dc, "solver_feedback", {})
         if status not in (K.cp_model.OPTIMAL, K.cp_model.FEASIBLE):
+            self.logWin.progress.finish(status)
             self.dc.status(report.get("summary", f"Solver beendet: {K.status_to_str(status)}"))
             self._show_solver_feedback(report, status)
             return
@@ -4355,6 +4370,7 @@ class MainWindow(QMainWindow):
                 f"Späte Prüfungslagen {student}: Slotindexsumme {sum(slots)} "
                 f"statt höchstens {self.dc.settings.constraints.fair_day_distribution_slotsum} "
                 "(GUI-Bewertung, kein Solverziel).")
+        self.logWin.progress.finish(status)
         self._show_solver_feedback(report, status)
 
     def _show_solver_feedback(self, report, status):
@@ -4470,6 +4486,7 @@ class MainWindow(QMainWindow):
 
     def _on_solver_error(self, msg: str):
         self._solver_pending = False
+        self.logWin.progress.finish(None)
         self.dc.report_error("Solver-Fehler", Exception(msg))
         QMessageBox.critical(self, "Fehler", msg)
 
@@ -6392,26 +6409,6 @@ class WorkloadDialog(QDialog):
             pass
         super().accept()
 
-class LogWindow(QDialog):
-    def __init__(self, parent, dc: DataController):
-        super().__init__(parent)
-        self.setWindowTitle("Logbuch")
-        # Mindestgröße, damit es nicht kleiner gezogen werden kann
-        self.setMinimumSize(700, 450)
-        self.resize(900, 600)        
-        self.dc = dc
-        layout = QVBoxLayout(self)
-        self.text = QPlainTextEdit()
-        self.text.setReadOnly(True)
-        layout.addWidget(self.text)
-        box = QDialogButtonBox(QDialogButtonBox.Close)
-        layout.addWidget(box)
-        box.rejected.connect(self.reject); box.accepted.connect(self.accept)
-        self.dc.logMessage.connect(self.append)
-
-    def append(self, msg: str):
-        self.text.appendPlainText(msg)
-
 # -------------------------
 # Integrierte Live-Vorschau
 # -------------------------
@@ -6419,13 +6416,16 @@ class PreviewBridge(QObject):
     """Queued signals safely move preview updates from solver thread to GUI."""
 
     snapshot_ready = Signal(object)  # complete MIP plan rows, including rooms
-    progress_ready = Signal(object)   # CP-SAT incumbent counter; must not clear plan grid
+    preparing = Signal(int)
+    search_started = Signal(float, float)
+    progress_ready = Signal(float)  # Anteil der erreichten Verbesserung im Zeitmodell
+    room_progress = Signal(int, int)
+    refinement_started = Signal(float, float)
+    plan_ready = Signal()
     callback_log = Signal(str)
 
 
 bridge = PreviewBridge()
-preview_dispatchers = []
-preview_sessions = {}
 OCCUPIED_COLOR = QColor("#79cf8a")
 RELEASED_COLOR = QColor("#ef8585")
 REPLACED_COLOR = QColor("#f4ae55")
@@ -6453,6 +6453,113 @@ def _log_mip_status(message: str) -> None:
     bridge.callback_log.emit(f"[{time.strftime('%H:%M:%S')}] {message}")
 
 
+class SolverProgress(QWidget):
+    """Geschätzter Fortschritt eines Solverlaufs bis zur Übernahme des Plans."""
+
+    def __init__(self, parent):
+        super().__init__(parent)
+        row = QHBoxLayout(self)
+        row.setContentsMargins(0, 0, 0, 0)
+        self.bar = QProgressBar(self)
+        self.bar.setRange(0, 100)
+        self.bar.setValue(0)
+        self.bar.setTextVisible(False)
+        row.addWidget(self.bar, 1)
+        # Ein separates Label zeigt den Text auch beim nativen macOS-Stil.
+        self.label = QLabel("0 % · Bereit", self)
+        self.label.setMinimumWidth(self.label.fontMetrics().horizontalAdvance("100 % · Zeitplanoptimierung"))
+        row.addWidget(self.label)
+        self.timer = QTimer(self)
+        self.timer.setInterval(1000)
+        self.timer.timeout.connect(self._tick)
+        self._active = False
+        bridge.preparing.connect(self.prepare)
+        bridge.search_started.connect(self.start_search)
+        bridge.progress_ready.connect(self.update_quality)
+        bridge.room_progress.connect(self.update_rooms)
+        bridge.refinement_started.connect(self.start_refinement)
+        bridge.plan_ready.connect(self.plan_ready)
+
+    def _display(self, percent, phase):
+        value = max(self.bar.value(), round(percent))
+        self.bar.setValue(value)
+        self.label.setText(f"{value} % · {phase}")
+
+    def start(self):
+        self.timer.stop()
+        self._active = True
+        self.bar.setValue(0)
+        self.prepare(0)
+
+    @Slot(int)
+    def prepare(self, percent):
+        if self._active:
+            self._display(percent, "Vorbereitung")
+
+    @Slot(float, float)
+    def start_search(self, started, limit):
+        if not self._active:
+            return
+        self._started, self._limit = started, limit
+        self._quality = 0.0
+        self._tick()
+        self.timer.start()
+
+    @Slot(float)
+    def update_quality(self, quality):
+        if self.timer.isActive() and self._quality is not None:
+            self._quality = max(self._quality, quality)
+            self._tick()
+
+    @Slot(int, int)
+    def update_rooms(self, completed, total):
+        if not self._active:
+            return
+        self.timer.stop()
+        self._display(85 + 10 * completed / max(1, total), "Raumvergabe")
+
+    @Slot(float, float)
+    def start_refinement(self, started, limit):
+        if not self._active:
+            return
+        self._started, self._limit = started, limit
+        self._quality = None
+        self._tick()
+        self.timer.start()
+
+    def _tick(self):
+        elapsed = max(0.0, time.monotonic() - self._started)
+        fraction = min(1.0, elapsed / self._limit) if self._limit > 0 else 0.0
+        if self._quality is None:
+            self._display(95 + 4 * fraction, "Nachoptimierung")
+        else:
+            # Der Qualitätsbonus sinkt mit dem verbleibenden Zeitbudget auf null.
+            progress = fraction + 0.3 * (1 - fraction) * self._quality
+            self._display(5 + 80 * progress, "Zeitplanoptimierung")
+
+    @Slot()
+    def plan_ready(self):
+        if self._active:
+            self.timer.stop()
+            self._display(99, "Planübernahme")
+
+    def finish(self, status):
+        # Bei kurzen Zeitlimits kann der Lauf bereits vor dem ersten Timer-Tick enden.
+        if self.timer.isActive():
+            self._tick()
+        self.timer.stop()
+        self._active = False
+        if status in K.SOLUTION_STATUSES:
+            self._display(100, "Abgeschlossen")
+        else:
+            phase = {
+                K.cp_model.INFEASIBLE: "Kein zulässiger Plan",
+                K.cp_model.UNKNOWN: "Kein Plan im Zeitlimit",
+                K.cp_model.MODEL_INVALID: "Ungültiges Modell",
+            }.get(status, "Solverfehler")
+            self._display(self.bar.value(), phase)
+
+
 class LiveLogWindow(QDialog):
     """Existing log window extended with a read-only live plan above the log."""
 
@@ -6477,14 +6584,9 @@ class LiveLogWindow(QDialog):
         layout.setSpacing(4)
 
         splitter = QSplitter(Qt.Vertical, self)
-        self.plan_label = QLabel("Warte auf die erste vollständige CP-SAT-/MIP-Zwischenlösung")
-        self.plan_label.setWordWrap(True)
         plan_panel = QWidget(self)
         plan_layout = QVBoxLayout(plan_panel)
         plan_layout.setContentsMargins(0, 0, 0, 0)
-        plan_layout.setSpacing(2)
-        plan_layout.addWidget(self.plan_label)
-        self.plan_label.hide()
         self.plan_view = QTableWidget(self)
         self.plan_view.setEditTriggers(QAbstractItemView.NoEditTriggers)
         self.plan_view.setSelectionMode(QAbstractItemView.NoSelection)
@@ -6523,6 +6625,8 @@ class LiveLogWindow(QDialog):
         self.text.setReadOnly(True)
         self._has_solver_output = False
         status_layout.addWidget(self.text, 1)
+        self.progress = SolverProgress(status_panel)
+        status_layout.addWidget(self.progress)
         splitter.addWidget(status_panel)
         splitter.setStretchFactor(0, 4)
         splitter.setStretchFactor(1, 1)
@@ -6536,7 +6640,6 @@ class LiveLogWindow(QDialog):
         dc.logMessage.connect(self.append)
         bridge.callback_log.connect(self._append_solver)
         bridge.snapshot_ready.connect(self._render_complete_plan)
-        bridge.progress_ready.connect(self._update_progress_label)
         QTimer.singleShot(0, self._fit_table_to_view)
 
     def _initial_log_width(self) -> int:
@@ -6559,13 +6662,14 @@ class LiveLogWindow(QDialog):
                 tuple(sorted(self.dc.settings.constraints.no_exam_days or [])))
 
     def prepare_for_solver(self, clear_previous_log: bool = False) -> None:
-        if clear_previous_log and self._has_solver_output:
-            self.text.clear()
-            self._has_solver_output = False
+        if clear_previous_log:
+            self.progress.start()
+            if self._has_solver_output:
+                self.text.clear()
+                self._has_solver_output = False
         self._final_preview_received = False
         self._last_preview_number = -1
         self._rebuild_plan_grid(list(self.dc.settings.rooms or []))
-        self.plan_label.setText("Warte auf die erste vollständige CP-SAT-/MIP-Zwischenlösung")
 
     def showEvent(self, event) -> None:
         # The log window is constructed before imports and settings are edited.
@@ -6683,8 +6787,6 @@ class LiveLogWindow(QDialog):
         self._cell_exam_ids = dict(exam_ids)
         self.visible_blocks = len(occupied)
         self._clear_released_slots()
-        prefix = "finaler Plan" if update.get("is_final") else "aktueller Plan"
-        self.plan_label.setText(f"{prefix} · Lösung #{number} · {len(occupied)} belegte Slots")
 
     def _clear_released_slots(self) -> None:
         now = time.monotonic()
@@ -6714,13 +6816,6 @@ class LiveLogWindow(QDialog):
     def _append_solver(self, message: str) -> None:
         self._has_solver_output = True
         self.append(message)
-
-    def _update_progress_label(self, update: Any) -> None:
-        if not isinstance(update, dict) or self._final_preview_received:
-            return
-        number = update.get("solution_number", "?")
-        suffix = " · MIP-Zwischenplan wird berechnet" if update.get("mip_pending") else ""
-        self.plan_label.setText(f"aktuelle CP-SAT-Lösung #{number}{suffix}")
 
 
 def _snapshot_from_callback(callback: Any, scheduler: Any) -> List[Dict[str, Any]]:
@@ -6776,6 +6871,8 @@ class RoomPreviewDispatcher:
 
     def __init__(self, scheduler: Any):
         self.scheduler = scheduler
+        self.solution_number = 0
+        self.quality = 0.0
         self.last_emitted_solution = 0
         self.executor = ThreadPoolExecutor(max_workers=1, thread_name_prefix="KoPlaS-preview-MIP")
         # Bei bereits fertigen Futures läuft add_done_callback synchron im
@@ -6784,6 +6881,26 @@ class RoomPreviewDispatcher:
         self.busy = False
         self.pending = None
         self.accepting_updates = True
+
+    def on_solution(self, callback, solution_number: int) -> None:
+        self.solution_number = solution_number
+        objective = callback.ObjectiveValue()
+        bound = callback.BestObjectiveBound()
+        if solution_number == 1:
+            # Beide Werte in derselben Skalierung einschließlich der Fachkontingente.
+            self.initial_objective = objective
+            self.initial_gap = objective - bound
+        if self.initial_gap <= 0 or objective <= bound:
+            quality = 1.0
+        else:
+            improvement = (self.initial_objective - objective) / self.initial_gap
+            quality = 0.2 + 0.8 * min(1.0, max(0.0, improvement))
+        # Kleine Verbesserungen sammeln, ohne die GUI mit Signalen zu überlasten.
+        if quality > self.quality and (quality - self.quality >= 0.001 or quality == 1.0):
+            self.quality = quality
+            bridge.progress_ready.emit(quality)
+        if solution_number == 1 or solution_number % 5 == 0:
+            self.submit(_snapshot_from_callback(callback, self.scheduler), solution_number)
 
     def submit(self, rows: List[Dict[str, Any]], solution_number: int) -> None:
         with self.lock:
@@ -6827,26 +6944,37 @@ class RoomPreviewDispatcher:
             self.pending = None
         self.executor.shutdown(wait=wait)
 
+    def extract_final_plan(self, solver):
+        # Nur die endgültige Raumvergabe meldet Tage, keine parallele Vorschau.
+        def room_progress(completed, total):
+            bridge.room_progress.emit(completed, total)
+            if completed == total:
+                bridge.refinement_started.emit(time.monotonic(), self.scheduler._refinement_time_budget)
+
+        number = self.solution_number
+        bridge.room_progress.emit(0, 0)
+        _log_mip_status(f"Start Raumvergabe und Nachoptimierung für finale Lösung #{number}")
+        try:
+            rows = self.scheduler.extract_schedule(solver, room_progress=room_progress)
+        except Exception as exc:
+            _log_mip_status(f"Raumvergabe für finale Lösung #{number} fehlgeschlagen: {exc}")
+            raise
+        bridge.plan_ready.emit()
+        _log_mip_status(f"Ende Raumvergabe und Nachoptimierung für finale Lösung #{number}")
+        if rows and all(row.get("Raum") for row in rows):
+            bridge.snapshot_ready.emit({
+                "rows": rows,
+                "rooms": list(self.scheduler.params.rooms),
+                "solution_number": number,
+                "rooms_ready": True,
+                "is_final": True,
+            })
+            bridge.callback_log.emit(f"finaler Plan: Lösung #{number} übernommen.")
+        return rows
+
 
 def install_live_preview() -> None:
-    """Install runtime-only hooks before MainWindow and SolverWorker are created."""
-    global LogWindow
-    LogWindow = LiveLogWindow
-    original_on_assign = MainWindow.on_assign
-
-    def assign_with_empty_preview(window):
-        was_running = window._solver_is_running()
-        result = original_on_assign(window)
-        # Only reset after all start checks passed. Worker signals are queued
-        # and will be displayed after this GUI handler returns.
-        if not was_running and window._solver_pending:
-            window.logWin.prepare_for_solver(clear_previous_log=True)
-        return result
-
-    MainWindow.on_assign = assign_with_empty_preview
-    cp_model = K.cp_model
-    original_scheduler_solve = K.ColloquiumScheduler.solve
-    original_extract_schedule = K.ColloquiumScheduler.extract_schedule
+    """Keep the per-day room solver details out of the GUI log."""
     original_assign_rooms = K.ColloquiumScheduler.assign_rooms_for_day_mip
     original_vprint = K.vprint
     mip_log_context = threading.local()
@@ -6866,85 +6994,6 @@ def install_live_preview() -> None:
     K.vprint = compact_vprint
     K.ColloquiumScheduler.assign_rooms_for_day_mip = assign_rooms_without_details
 
-    def extract_with_final_preview(scheduler, solver):
-        # This is the very same extraction consumed by DataController and
-        # posted into the main planning view, including its room MIP results.
-        session = preview_sessions.get(id(scheduler))
-        solution_number = session["state"]["solution_number"] if session is not None else "?"
-        _log_mip_status(f"Start Raumvergabe und Nachoptimierung für finale Lösung #{solution_number}")
-        try:
-            rows = original_extract_schedule(scheduler, solver)
-        except Exception as exc:
-            _log_mip_status(f"Raumvergabe für finale Lösung #{solution_number} fehlgeschlagen: {exc}")
-            raise
-        _log_mip_status(f"Ende Raumvergabe und Nachoptimierung für finale Lösung #{solution_number}")
-        if session is not None and rows and all(row.get("Raum") for row in rows):
-            solution_number = session["state"]["solution_number"]
-            bridge.snapshot_ready.emit({
-                "rows": rows,
-                "rooms": list(scheduler.params.rooms),
-                "solution_number": solution_number,
-                "rooms_ready": True,
-                "is_final": True,
-            })
-            bridge.callback_log.emit(
-                f"finaler Plan: Lösung #{solution_number} übernommen."
-            )
-        return rows
-
-    K.ColloquiumScheduler.extract_schedule = extract_with_final_preview
-
-    def solve_with_preview(scheduler, *args, **kwargs):
-        original_callback_base = cp_model.CpSolverSolutionCallback
-        state = {"last_emit": 0.0, "solution_number": 0}
-        dispatcher = RoomPreviewDispatcher(scheduler)
-        preview_dispatchers.append(dispatcher)
-        preview_sessions[id(scheduler)] = {"state": state}
-
-        class PreviewCallbackBase(original_callback_base):
-            def __init_subclass__(cls, **class_kwargs):
-                super().__init_subclass__(**class_kwargs)
-                original_callback = cls.__dict__.get("OnSolutionCallback")
-                if original_callback is None:
-                    return
-
-                def on_solution_with_preview(instance):
-                    state["solution_number"] += 1
-                    solution_number = state["solution_number"]
-                    now = time.monotonic()
-                    snapshot = None
-                    if solution_number == 1 or solution_number % 5 == 0:
-                        snapshot = _snapshot_from_callback(instance, scheduler)
-                        dispatcher.submit(snapshot, solution_number)
-                    # Keep callback work bounded and show only the newest
-                    # incumbent at most five times per second. MIP room
-                    # assignment runs separately on its own worker thread.
-                    if now - state["last_emit"] >= 0.2:
-                        bridge.progress_ready.emit({
-                            "solution_number": solution_number,
-                            "mip_pending": solution_number == 1 or solution_number % 5 == 0,
-                        })
-                        state["last_emit"] = now
-                    # Run KoPlaS's original progress calculation and logging
-                    # on the same callback instance, preserving its live data.
-                    original_callback(instance)
-
-                cls.OnSolutionCallback = on_solution_with_preview
-
-        # ColloquiumScheduler.solve defines FriendlyProgress inside the method.
-        # Temporarily replace the base symbol so its callback is instrumented
-        # at class creation and the existing progress callback remains intact.
-        cp_model.CpSolverSolutionCallback = PreviewCallbackBase
-        try:
-            return original_scheduler_solve(scheduler, *args, **kwargs)
-        finally:
-            # Only MIP results completed while CP-SAT is still searching may
-            # update the live preview. Do not let stale room jobs compete with
-            # final schedule extraction after this method returns.
-            dispatcher.shutdown(wait=False)
-            cp_model.CpSolverSolutionCallback = original_callback_base
-
-    K.ColloquiumScheduler.solve = solve_with_preview
 
 # -------------------------
 # main
