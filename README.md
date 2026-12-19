@@ -57,7 +57,7 @@ python -m pip install PySide6 pandas ortools python-docx openpyxl
 
 | Datei | Aufgabe |
 | --- | --- |
-| `KoPlaS.py` (1.2.11 Build 81) | Grafische Desktop-Anwendung, Datenverwaltung, interaktive Planung und Exportsteuerung |
+| `KoPlaS.py` (1.2.11 Build 82) | Grafische Desktop-Anwendung, Datenverwaltung, interaktive Planung und Exportsteuerung |
 | `kolloPlaner.py` (0.2 Build 29) | Solver-Logik für die Zeit- und Raumplanung mit CP-SAT und MIP |
 | `import_asv.py` (0.1 Build 6) | Einlesen und Umformen von ASV-CSV-Daten für den Import in den Planungsablauf |
 | `export.py` (0.1 Build 14) | Erzeugung der Word-Pläne und Excel-Tabellen |
@@ -72,10 +72,11 @@ python -m pip install PySide6 pandas ortools python-docx openpyxl
 
 ## Version und Änderungshistorie
 
-**Aktuelle Version 1.2.11 (Build 81) · Solver 0.2 (Build 29)**
+**Aktuelle Version 1.2.11 (Build 82) · Solver 0.2 (Build 29)**
 
 ### Version 1.2.11
 
+- Die Livevorschau für Raster und Parkplatz endet auch bei Abbruch oder Ablage am Ausgangsort.
 - Unter dem Solverprotokoll zeigt ein Balken die aktuelle Phase und den geschätzten Fortschritt aus Laufzeit und Lösungsqualität. 100 % erscheinen nach der Planübernahme.
 - kleinere Anpassungen an der Text- und Informationsausgabe
 - Die Solver-Endmeldung führt geringe Schülerabstände einmal auf. Startwünsche nennen Schülername und Fach.

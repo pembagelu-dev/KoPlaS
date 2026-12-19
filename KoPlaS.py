@@ -1,4 +1,4 @@
-Version = "1.2.11 (Build 81)"
+Version = "1.2.11 (Build 82)"
 
 import sys
 import os
@@ -2155,6 +2155,8 @@ class RightModel(QAbstractTableModel):
         return None
 
     def flags(self, index: QModelIndex):
+        if not index.isValid():
+            return Qt.NoItemFlags
         fl = Qt.ItemIsEnabled | Qt.ItemIsSelectable | Qt.ItemIsDropEnabled
         w, d, s = self.rows[index.row()]
         room = self.rooms[index.column()]
@@ -3121,7 +3123,20 @@ class ExportPlanOptionsDialog(QDialog):
 # -------------------------
 # Hauptfenster
 # -------------------------
-class RightTableView(QTableView):
+class DragTableView(QTableView):
+    """Beendet die Livevorschau auch dann, wenn Qt keinen Drop ans Modell weitergibt."""
+
+    def startDrag(self, supportedActions):
+        try:
+            super().startDrag(supportedActions)
+        finally:
+            RightModel.current_drag_exam_idx = None
+            RightModel.current_drag_from_subindex = None
+            RightModel.current_drag_block = None
+            self.model().dc.uiRefreshRequested.emit()
+
+
+class RightTableView(DragTableView):
     """Keep range selections intact and record the cell used to drag the block."""
     def startDrag(self, supportedActions):
         current = self.currentIndex()
@@ -3262,7 +3277,7 @@ class MainWindow(QMainWindow):
         self.rightView.verticalScrollBar().valueChanged.connect(self.leftView.verticalScrollBar().setValue)
 
         # Neue Parkplatz-View rechts vom Plan
-        self.parkingView = QTableView()
+        self.parkingView = DragTableView()
         self.parkingModel = ParkingModel(self.dc)
         self.parkingView.setModel(self.parkingModel)
         self.parkingView.setItemDelegate(ParkingDelegate(self.dc, self.parkingView))
