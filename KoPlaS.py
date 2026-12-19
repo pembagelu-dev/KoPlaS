@@ -1,4 +1,4 @@
-Version = "1.2.11 (Build 82)"
+Version = "1.2.11 (Build 83)"
 
 import sys
 import os
@@ -9,7 +9,7 @@ import time
 from collections import defaultdict
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass, field, asdict, replace
-from typing import List, Dict, Tuple, Optional, Set, Any
+from typing import List, Dict, Tuple, Optional, Set, Any, NamedTuple
 from datetime import datetime, timedelta
 
 from PySide6.QtCore import (
@@ -89,8 +89,21 @@ COLOR_SOFT_WARN = QColor(255, 230, 200)       # hellorange
 COLOR_ALLOWED = QColor(220, 255, 220)         # hellgrün
 COLOR_NORMAL = QColor(255, 255, 255)
 COLOR_SOFT_SECOND_SLOT = QColor(255, 255, 200)  # hellgelb für "Start im 2. Slot"
-COLOR_HIGHLIGHT_VIOLET = QColor(230, 220, 255)  # temporäre Hervorhebung (hell-violett)
+HIGHLIGHT_ROLE = Qt.UserRole + 1
+COLOR_HIGHLIGHT_VIOLET = QColor(145, 52, 200)  # Rahmen für Suche und Hervorhebung
 COLOR_FAIR_DISTRIBUTION = QColor(210, 235, 255)  # hellblau für späte Doppelprüfungen (faire Tagesverteilung)
+
+
+def conflict_color(level, messages, fair, default=COLOR_NORMAL):
+    """Gemeinsame Priorität für Vorschau, Plan und Parkplatz."""
+    if level == "hard":
+        return COLOR_HARD_FORBIDDEN
+    if level == "soft":
+        if any(message != PREFERRED_SLOT_WARNING for message in messages):
+            return COLOR_SOFT_WARN
+        return COLOR_SOFT_SECOND_SLOT
+    return COLOR_FAIR_DISTRIBUTION if fair else default
+
 
 # Zeitkonstanten der Solver (CP und MIP)
 MAX_CP_TIME_LIMIT = 500000
@@ -351,6 +364,179 @@ class ScheduleItem:
     SlotIndex: Optional[int]
     Raum: Optional[str]
 
+
+class ExamPosition(NamedTuple):
+    week: int
+    day: int
+    slot: int
+    room: str
+
+    @property
+    def ordinal(self) -> int:
+        return (self.week - 1) * 7 + self.day
+
+
+@dataclass
+class ExamConflicts:
+    hard: List[str] = field(default_factory=list)
+    soft: List[str] = field(default_factory=list)
+    fair: bool = False
+
+    @property
+    def level(self) -> Optional[str]:
+        return "hard" if self.hard else "soft" if self.soft else None
+
+    @property
+    def messages(self) -> List[str]:
+        return list(dict.fromkeys(self.hard + self.soft))
+
+
+class ConflictEvaluator:
+    """Indizes eines Planstands. Eine Vorschau überschreibt nur die bewegten Positionen."""
+
+    def __init__(self, exams: List[Exam], schedule: List[ScheduleItem], constraints: ConstraintsSettings):
+        self.c = constraints
+        self.exams = {ex.idx: ex for ex in exams}
+        self.subject = {ex.idx: K.subject_core(ex.Fach) for ex in exams}
+        self.staff = {ex.idx: K.exam_staff(ex.Pruefer, ex.Beisitzer) for ex in exams}
+        self.by_person = defaultdict(list)
+        self.by_student = defaultdict(list)
+        for ex in exams:
+            self.by_student[ex.Schueler].append(ex.idx)
+            for person in self.staff[ex.idx]:
+                self.by_person[person].append(ex.idx)
+
+        self.chunk_by_id = {}
+        if constraints.hard_grouping_enabled:
+            for chunk in grouping_exam_chunks(exams, constraints.grouping_block_size):
+                ids = tuple(ex.idx for ex in chunk)
+                for idx in ids:
+                    self.chunk_by_id[idx] = ids
+
+        self.positions: Dict[int, ExamPosition] = {}
+        self.by_day = defaultdict(set)
+        for item in schedule:
+            if (item.ExamIdx not in self.exams or not item.Raum or item.Woche is None
+                    or item.Tag not in DAY_INDEX or item.SlotIndex is None):
+                continue
+            pos = ExamPosition(int(item.Woche), DAY_INDEX[item.Tag], int(item.SlotIndex), item.Raum)
+            self.positions[item.ExamIdx] = pos
+            self.by_day[pos.week, pos.day].add(item.ExamIdx)
+
+    @staticmethod
+    def _group_error(positions: List[Optional[ExamPosition]]) -> Optional[str]:
+        planned = [pos for pos in positions if pos is not None]
+        if not planned:
+            return None
+        if len(planned) != len(positions):
+            return "Kopplungsblock unvollständig (Prüfungen im Parkplatz)"
+        if len({(pos.week, pos.day) for pos in planned}) != 1:
+            return "Kopplungsblock verletzt (Gruppierung)"
+        slots = sorted(pos.slot for pos in planned)
+        if (len({pos.room for pos in planned}) != 1
+                or slots != list(range(slots[0], slots[0] + len(slots)))):
+            return "Kopplungsblock verletzt (nicht konsekutive Slots im selben Raum)"
+        return None
+
+    def evaluate(self, idx: int, moves: Optional[Dict[int, ExamPosition]] = None) -> ExamConflicts:
+        """Bewertet eine Prüfung im tatsächlichen oder vollständig verschobenen Plan."""
+        moves = moves or {}
+
+        def position(exam_id):
+            return moves.get(exam_id, self.positions.get(exam_id))
+
+        result = ExamConflicts()
+        chunk = self.chunk_by_id.get(idx)
+        if chunk:
+            error = self._group_error([position(member) for member in chunk])
+            if error:
+                result.hard.append(error)
+
+        pos = position(idx)
+        if pos is None:
+            return result  # Im Parkplatz gilt nur die Kopplungsregel.
+
+        c = self.c
+        ex = self.exams[idx]
+        w, d, s, room = pos
+        token = f"{DAYS[d]}{w}"
+        if c.hard_no_exam_days_enabled and token in (c.no_exam_days or []):
+            result.hard.append(f"Tag gesperrt ({token})")
+        if c.hard_unavailability:
+            unavailable = c.unavailability or {}
+            if token in unavailable.get(ex.Pruefer, []):
+                result.hard.append(f"Prüfer abwesend ({token})")
+            if ex.Beisitzer and token in unavailable.get(ex.Beisitzer, []):
+                result.hard.append(f"Beisitzer abwesend ({token})")
+
+        daily_counts = {}
+        for person in sorted(self.staff[idx]):
+            assignments = [p for i in self.by_person[person] if (p := position(i)) is not None]
+            today = [p for p in assignments if (p.week, p.day) == (w, d)]
+            if any(p.room != room for p in today):
+                result.hard.append(f"Raumwechsel am selben Tag ({person})")
+            if c.hard_max_days_per_teacher_enabled and c.hard_max_days_per_teacher_K is not None:
+                days = {(p.week, p.day) for p in assignments}
+                limit = c.max_days_by_teacher.get(person, c.hard_max_days_per_teacher_K)
+                if len(days) > limit:
+                    result.hard.append(f"Max Tage pro Person überschritten (K={limit})")
+            daily_counts[person] = len(today)
+            limit = c.max_per_day_by_teacher.get(person, c.default_max_per_day)
+            if len(today) > limit:
+                result.soft.append(f"{person}: maximale Prüfungen pro Tag überschritten (>{limit})")
+
+        # Die alten Plätze der verschobenen Prüfungen zählen nicht mehr mit.
+        subject = self.subject[idx]
+        previous_subject = None
+        parallel = 1
+        for other_id in self.by_day.get((w, d), set()).union(moves):
+            if other_id == idx:
+                continue
+            other_pos = position(other_id)
+            if (other_pos.week, other_pos.day) != (w, d):
+                continue
+            other_subject = self.subject[other_id]
+            if other_pos.room == room:
+                if other_subject != subject:
+                    result.hard.append("Mehrere Fachkerne im selben Raum am selben Tag")
+                if other_pos.slot == s - 1:
+                    previous_subject = other_subject
+            if other_pos.slot != s:
+                continue
+            if other_subject == subject:
+                parallel += 1
+            other = self.exams[other_id]
+            if other.Schueler == ex.Schueler:
+                result.hard.append("Schülerkonflikt im gleichen Slot")
+            if other.Pruefer == ex.Pruefer:
+                result.hard.append("Prüferkonflikt im gleichen Slot")
+            be, other_be = ex.Beisitzer or "", other.Beisitzer or ""
+            if be == other_be and (be or not c.ignore_empty_beisitzer):
+                result.hard.append("Beisitzerkonflikt im gleichen Slot")
+            if ((other.Pruefer == be and (be or not c.ignore_empty_beisitzer))
+                    or (ex.Pruefer == other_be and (other_be or not c.ignore_empty_beisitzer))):
+                result.hard.append("Rollenübergreifender Konflikt im gleichen Slot")
+
+        if subject in c.subject_quotas and K.subject_quota_overages({(w, d, s, subject): parallel}, c.subject_quotas):
+            capacity = c.subject_quotas[subject] // 2
+            result.soft.append(f"{SUBJECT_QUOTA_WARNING} ({subject}: {parallel} statt höchstens {capacity})")
+        if c.soft_prefer_second_slot_start and starts_outside_preferred_slot(s, ex, previous_subject, c, daily_counts):
+            result.soft.append(PREFERRED_SLOT_WARNING)
+
+        others = [p for i in self.by_student[ex.Schueler] if i != idx and (p := position(i)) is not None]
+        if c.hard_student_one_per_week and any(p.week == w for p in others):
+            result.hard.append(f"Schüler bereits eine Prüfung in Woche {w}")
+        if others:
+            gap = min(abs(pos.ordinal - p.ordinal) for p in others)
+            if c.hard_min_gap_days_same_student is not None and gap < c.hard_min_gap_days_same_student:
+                result.hard.append("Mindestabstand Schüler verletzt")
+            if c.soft_desired_gap_days_same_student is not None and gap < c.soft_desired_gap_days_same_student:
+                result.soft.append(STUDENT_GAP_WARNING)
+        result.fair = (c.fair_day_distribution_enabled and len(others) == 1
+                       and s + others[0].slot > c.fair_day_distribution_slotsum)
+        return result
+
+
 @dataclass
 class Teacher:
     Lehrkraft: str
@@ -579,32 +765,6 @@ class EditTeacherFieldCommand(BaseCommand):
     def label(self) -> str:
         return f"Lehrkraft {self.teacher_code}: {self.field_name} geändert"
 
-class MoveExamCommand(BaseCommand):
-    def __init__(self, exam_idx: int, before: Dict[str, Any], after: Dict[str, Any]):
-        self.exam_idx = exam_idx
-        self.before = before  # keys: Woche, Tag, SlotIndex, Uhrzeit, Raum
-        self.after = after
-        
-    def _apply_state(self, dc: "DataController", state: Dict[str, Any]):
-        dc.check_move_targets({self.exam_idx: state})
-        for it in dc.schedule:
-            if it.ExamIdx == self.exam_idx:
-                it.Woche = state.get("Woche")
-                it.Tag = state.get("Tag")
-                it.SlotIndex = state.get("SlotIndex")
-                it.Raum = state.get("Raum")
-                # Uhrzeit nicht blind aus state setzen, sondern konsistent neu berechnen:
-                # Nur wenn der Block geplant ist (Woche/Tag/SlotIndex gesetzt) -> Uhrzeit berechnen;
-                # Parkplatz -> Uhrzeit None
-                dc.recompute_item_time(it)
-                break
-    def apply(self, dc: "DataController"):
-        self._apply_state(dc, self.after)
-    def revert(self, dc: "DataController"):
-        self._apply_state(dc, self.before)
-    def label(self) -> str:
-        return "Block verschoben"
-
 class MoveExamsCommand(BaseCommand):
     """Verschiebt mehrere Prüfungen als eine Undo-/Redo-Aktion."""
     def __init__(self, before: Dict[int, Dict[str, Any]], after: Dict[int, Dict[str, Any]]):
@@ -624,7 +784,6 @@ class MoveExamsCommand(BaseCommand):
             item.Raum = state["Raum"]
             dc.recompute_item_time(item)
         dc.evaluate_conflicts()
-        dc.evaluate_fair_day_distribution()
         dc.dataChanged.emit()
 
     def apply(self, dc: "DataController"):
@@ -690,7 +849,6 @@ class EditExamBeisitzerBatchCommand(BaseCommand):
                 item.Beisitzer = values[item.ExamIdx]
         try:
             dc.evaluate_conflicts()
-            dc.evaluate_fair_day_distribution()
             dc.count_beisitzer(emit=False)
             dc.calculate_belastung(emit=False)
         except Exception:
@@ -865,6 +1023,22 @@ class DataController(QObject):
     def clear_highlight(self):
         self.highlight_mode, self.highlight_value = None, None
     
+    def is_highlighted(self, exam: Optional[Exam]) -> bool:
+        mode, value = self.highlight_mode, self.highlight_value
+        if not exam or not mode or value is None:
+            return False
+        if mode == "pruefer":
+            return (exam.Pruefer or "") == value
+        if mode == "beisitzer":
+            return (exam.Beisitzer or "") == value
+        if mode == "schueler":
+            return (exam.Schueler or "") == value
+        if mode == "fach":
+            return K.subject_core(exam.Fach) == value
+        if mode == "search":
+            return exam_matches_criteria_caseins_contains(exam, value)
+        return False
+
     def count_beisitzer(self, emit: bool = True):
         """
         Zählt für jede Lehrkraft (identifiziert über Teacher.Lehrkraft) die Anzahl
@@ -1083,6 +1257,30 @@ class DataController(QObject):
     # -------------------------
     # Undo/Redo API
     # -------------------------
+    def move_exams(self, moves: Dict[int, Optional[ExamPosition]]) -> List[str]:
+        """Übernimmt alle Ziele als einen Undo-Schritt. None bezeichnet den Parkplatz."""
+        before = {
+            it.ExamIdx: {"Woche": it.Woche, "Tag": it.Tag, "SlotIndex": it.SlotIndex, "Raum": it.Raum}
+            for it in self.schedule if it.ExamIdx in moves
+        }
+        after = {
+            idx: ({"Woche": pos.week, "Tag": DAYS[pos.day], "SlotIndex": pos.slot, "Raum": pos.room}
+                  if pos else {"Woche": None, "Tag": None, "SlotIndex": None, "Raum": ""})
+            for idx, pos in moves.items()
+        }
+        self.clear_highlight()
+        command = MoveExamsCommand(before, after)
+        command.apply(self)
+        if before != after:
+            self.push_command(command)
+
+        messages = []
+        for idx in moves:
+            messages.extend(self.conflict_map.get(idx, (None, []))[1])
+            if self.fair_day_map.get(idx):
+                messages.append("Beide Prüfungen liegen spät am Tag")
+        return list(dict.fromkeys(messages))
+
     def check_move_targets(self, states: Dict[int, Dict[str, Any]]):
         if not states.keys() <= {item.ExamIdx for item in self.schedule}:
             raise InvalidPlanChange("Eine betroffene Prüfung fehlt im aktuellen Plan.")
@@ -1330,6 +1528,7 @@ class DataController(QObject):
 
         # Schule (optional in älteren Dateien)
         self.school_name = obj.get("school_name") or None
+        self.evaluate_conflicts()
         self.clear_history()
         self.dataChanged.emit()
 
@@ -1347,9 +1546,6 @@ class DataController(QObject):
         self.status(f"Geöffnet: {os.path.basename(path)}")
         self.last_open_path = path
         self._dirty = False
-        #Nach dem Öffnen werden Konflikte evaluiert und markiert
-        self.evaluate_conflicts()
-        self.dataChanged.emit()
 
     # Export/Report API
     def build_slot_times(self) -> Dict[str, List[str]]:
@@ -1725,299 +1921,27 @@ class DataController(QObject):
     # Konfliktbewertung global (permanent)
     # -------------------------
     def evaluate_conflicts(self):
-        """
-        Berechnet für alle geplanten ScheduleItems (mit Woche/Tag/Slot und Raum != "")
-        harte und weiche Konflikte gemäß aktivierter Constraints.
-        Parkplatz-Items (Raum == "" oder ohne Woche/Tag/Slot) werden ignoriert.
-        Ergebnis in self.conflict_map.
-        """
-        cmap: Dict[int, Tuple[Optional[str], List[str]]] = {}
-        # Index auf schnelle Suche
-        exam_by_idx: Dict[int, Exam] = {e.idx: e for e in self.exams}
-        # Nur geplante Items berücksichtigen
-        planned = [it for it in self.schedule if (it.Raum is not None and it.Raum != "" and it.Woche is not None and it.Tag is not None and it.SlotIndex is not None)]
-        c = self.settings.constraints
-        # Hilfsstrukturen
-        # Map (w,d,s) -> Liste ExamIdx im Slot (über Räume hinweg, zur Ressourcenkollision)
-        slot_map: Dict[Tuple[int,int,int], List[int]] = {}
-        subject_by_cell = {}
-        quota_groups = defaultdict(list)
-        for it in planned:
-            w = int(it.Woche); d = DAY_INDEX.get(it.Tag, None); s = int(it.SlotIndex)
-            if d is None:
-                continue
-            slot_map.setdefault((w,d,s), []).append(it.ExamIdx)
-            exam = exam_by_idx.get(it.ExamIdx)
-            if exam is not None:
-                subject = K.subject_core(exam.Fach)
-                subject_by_cell[w, d, s, it.Raum] = subject
-                if subject in c.subject_quotas:
-                    quota_groups[w, d, s, subject].append(it.ExamIdx)
-
-        ignore_empty_beis = bool(getattr(c, "ignore_empty_beisitzer", True))
-
-        # Funktion zum Markieren
-        def mark(idx: int, level: str, msg: str):
-            cur = cmap.get(idx, (None, []))
-            cur_level, msgs = cur
-            # Priorität: hard > soft > None
-            if cur_level is None or (cur_level == "soft" and level == "hard"):
-                cur_level = level
-            msgs = msgs + [msg]
-            cmap[idx] = (cur_level, msgs)
-
-        quota_counts = {key: len(ids) for key, ids in quota_groups.items()}
-        for key in K.subject_quota_overages(quota_counts, c.subject_quotas):
-            subject = key[-1]
-            capacity = c.subject_quotas[subject] // 2
-            for idx in quota_groups[key]:
-                mark(idx, "soft", f"{SUBJECT_QUOTA_WARNING} ({subject}: {quota_counts[key]} statt höchstens {capacity})")
-
-        subjects_by_room = defaultdict(set)
-        rooms_by_person = defaultdict(set)
-        for it in planned:
-            ex = exam_by_idx.get(it.ExamIdx)
-            if ex:
-                subjects_by_room[it.Woche, it.Tag, it.Raum].add(K.subject_core(ex.Fach))
-                for person in K.exam_staff(ex.Pruefer, ex.Beisitzer):
-                    rooms_by_person[it.Woche, it.Tag, person].add(it.Raum)
-
-        days_by_person = defaultdict(set)
-        daily_counts = defaultdict(lambda: defaultdict(int))
-        for it in planned:
-            w = int(it.Woche); d = DAY_INDEX.get(it.Tag, None)
-            if d is None:
-                continue
-            ex = exam_by_idx.get(it.ExamIdx)
-            if not ex:
-                continue
-            for person in K.exam_staff(ex.Pruefer, ex.Beisitzer):
-                days_by_person[person].add((w, d))
-                daily_counts[w, d][person] += 1
-
-        # Harter Check: max Tage pro Person (rollenübergreifend)
-        if c.hard_max_days_per_teacher_enabled and c.hard_max_days_per_teacher_K is not None:
-            K_days = int(c.hard_max_days_per_teacher_K)
-            for person, day_set in days_by_person.items():
-                person_K = c.max_days_by_teacher.get(person, K_days)
-                if len(day_set) > person_K:
-                    # Markiere alle Items an Tagen, die zur Überschreitung beitragen
-                    for it in planned:
-                        ex = exam_by_idx.get(it.ExamIdx)
-                        if not ex:
-                            continue
-                        if person in K.exam_staff(ex.Pruefer, ex.Beisitzer):
-                            mark(it.ExamIdx, "hard", f"Max Tage pro Person überschritten (K={person_K})")
-
-        # Prüfen pro geplantes Item (weitere Regeln)
-        for it in planned:
-            ex = exam_by_idx.get(it.ExamIdx)
-            if not ex:
-                continue
-            w = int(it.Woche); d = DAY_INDEX.get(it.Tag, None); s = int(it.SlotIndex)
-            if d is None:
-                continue
-                
-            # Harte Regeln
-            if len(subjects_by_room[it.Woche, it.Tag, it.Raum]) > 1:
-                mark(it.ExamIdx, "hard", "Mehrere Fachkerne im selben Raum am selben Tag")
-            for person in sorted(K.exam_staff(ex.Pruefer, ex.Beisitzer)):
-                if len(rooms_by_person[it.Woche, it.Tag, person]) > 1:
-                    mark(it.ExamIdx, "hard", f"Raumwechsel am selben Tag ({person})")
-
-            # 1) No-Exam-Days
-            if c.hard_no_exam_days_enabled:
-                tok = f"{DAYS[d]}{w}"
-                if tok in (c.no_exam_days or []):
-                    mark(it.ExamIdx, "hard", f"Tag gesperrt ({tok})")
-
-            # 2) Unavailability
-            if c.hard_unavailability:
-                una = c.unavailability or {}
-                tok = f"{DAYS[d]}{w}"
-                if ex.Pruefer in una and tok in una.get(ex.Pruefer, []):
-                    mark(it.ExamIdx, "hard", f"Prüfer abwesend ({tok})")
-                be = ex.Beisitzer or ""
-                if be and be in una and tok in una.get(be, []):
-                    mark(it.ExamIdx, "hard", f"Beisitzer abwesend ({tok})")
-
-            # 3) Ressourcenkollisionen im selben Slot
-            peers = [pid for pid in slot_map.get((w,d,s), []) if pid != it.ExamIdx]
-            for pid in peers:
-                other = exam_by_idx.get(pid)
-                if not other:
-                    continue
-                if other.Schueler == ex.Schueler:
-                    mark(it.ExamIdx, "hard", "Schülerkonflikt im gleichen Slot")
-                if other.Pruefer == ex.Pruefer:
-                    mark(it.ExamIdx, "hard", "Prüferkonflikt im gleichen Slot")
-                # Beisitzer-Kollision; leere ggf. ignorieren
-                ex_b = ex.Beisitzer or ""
-                ot_b = other.Beisitzer or ""
-                if not ignore_empty_beis or (ex_b != "" and ot_b != ""):
-                    if ex_b == ot_b:
-                        mark(it.ExamIdx, "hard", "Beisitzerkonflikt im gleichen Slot")
-                # Rollenübergreifend
-                if not ignore_empty_beis:
-                    if other.Pruefer == ex_b or ot_b == ex.Pruefer:
-                        mark(it.ExamIdx, "hard", "Rollenübergreifender Konflikt im gleichen Slot")
-                else:
-                    if (ex_b != "" and other.Pruefer == ex_b) or (ot_b != "" and ot_b == ex.Pruefer):
-                        mark(it.ExamIdx, "hard", "Rollenübergreifender Konflikt im gleichen Slot")
-
-            # 4) Tagesgrenze pro Lehrkraft (rollenübergreifende Warnung)
-            for person in sorted(K.exam_staff(ex.Pruefer, ex.Beisitzer)):
-                limit = c.max_per_day_by_teacher.get(person, c.default_max_per_day)
-                if daily_counts[w, d][person] > limit:
-                    mark(it.ExamIdx, "soft", f"{person}: maximale Prüfungen pro Tag überschritten (>{limit})")
-
-            # 5) Pro Schüler/Woche genau 1
-            if c.hard_student_one_per_week:
-                same_week = 0
-                for jt in planned:
-                    if jt.ExamIdx == it.ExamIdx:
-                        continue
-                    o = exam_by_idx.get(jt.ExamIdx)
-                    if o and o.Schueler == ex.Schueler and jt.Woche == w:
-                        same_week += 1
-                if same_week >= 1:
-                    mark(it.ExamIdx, "hard", f"Schüler bereits eine Prüfung in Woche {w}")
-
-            # 6) Mindestabstand gleiche/r Schüler/in (hart)
-            if c.hard_min_gap_days_same_student is not None:
-                req = int(c.hard_min_gap_days_same_student)
-                # 7 Tage pro Woche (inkl. Wochenende), exklusive Zählweise wie im CP-Snippet
-                ord_it = (w - 1) * 7 + d
-                for jt in planned:
-                    if jt.ExamIdx == it.ExamIdx:
-                        continue
-                    o = exam_by_idx.get(jt.ExamIdx)
-                    if (
-                        o
-                        and o.Schueler == ex.Schueler
-                        and jt.Woche is not None
-                        and jt.Tag is not None
-                    ):
-                        od = (int(jt.Woche) - 1) * 7 + DAY_INDEX.get(jt.Tag, 0)
-                        # Konsistent zu: abs(d1 - d2) >= req
-                        if abs(ord_it - od) < req:
-                            mark(it.ExamIdx, "hard", "Mindestabstand Schüler verletzt")
-                            break
-
-            # Weiche Regeln
-            # 1) Start im 2. Slot (weich)
-            if c.soft_prefer_second_slot_start and starts_outside_preferred_slot(
-                s, ex, subject_by_cell.get((w, d, s - 1, it.Raum)), c, daily_counts[w, d]
-            ):
-                mark(it.ExamIdx, "soft", PREFERRED_SLOT_WARNING)
-
-            # 2) gewünschter Abstand gleiche/r Schüler/in (weich)
-            if c.soft_desired_gap_days_same_student is not None:
-                desired = int(c.soft_desired_gap_days_same_student)
-                # 7 Tage pro Woche (inkl. Wochenende), exklusive Zählweise
-                ord_it = (w - 1) * 7 + d
-                for jt in planned:
-                    if jt.ExamIdx == it.ExamIdx:
-                        continue
-                    o = exam_by_idx.get(jt.ExamIdx)
-                    if (
-                        o
-                        and o.Schueler == ex.Schueler
-                        and jt.Woche is not None
-                        and jt.Tag is not None
-                    ):
-                        od = (int(jt.Woche) - 1) * 7 + DAY_INDEX.get(jt.Tag, 0)
-                        if abs(ord_it - od) < desired:
-                            mark(it.ExamIdx, "soft", STUDENT_GAP_WARNING)
-                            break
-
-        self.conflict_map = cmap
-        # kein automatisches dataChanged hier; der Aufrufer triggert Refresh
-
-        # --- Harte Prüfung der Kopplungsblöcke ---
-        # Entspricht der Solver-Reihenfolge: nach Schüler sortieren, dann anhand
-        # der eingestellten Blockgröße in unabhängig zu planende Teilblöcke teilen.
-        c = self.settings.constraints
-        if getattr(c, "hard_grouping_enabled", False):
-            planned_by_id = {
-                it.ExamIdx: it for it in self.schedule
-                if it.Raum not in (None, "") and it.Woche is not None
-                and it.Tag is not None and it.SlotIndex is not None
-            }
-
-            def mark_group_chunk(items: List[ScheduleItem], message: str) -> None:
-                for item in items:
-                    current_level, messages = cmap.get(item.ExamIdx, (None, []))
-                    if current_level is None or current_level == "soft":
-                        current_level = "hard"
-                    cmap[item.ExamIdx] = (current_level, messages + [message])
-
-            for exam_chunk in grouping_exam_chunks(self.exams, c.grouping_block_size):
-                # Teilweise geparkte oder unvollständige Blöcke werden hier nicht
-                # bewertet; die Live-Prüfung betrachtet wie bisher nur geplante Items.
-                items = [planned_by_id.get(exam.idx) for exam in exam_chunk]
-                if any(item is None for item in items):
-                    continue
-                chunk_items = [item for item in items if item is not None]
-                day_pairs = {(int(item.Woche), str(item.Tag)) for item in chunk_items}
-                if len(day_pairs) != 1:
-                    mark_group_chunk(chunk_items, "Kopplungsblock verletzt (Gruppierung)")
-                    continue
-
-                rooms = {str(item.Raum) for item in chunk_items}
-                slots = sorted(int(item.SlotIndex) for item in chunk_items)
-                if (
-                    len(rooms) != 1
-                    or len(set(slots)) != len(chunk_items)
-                    or any(slots[i] + 1 != slots[i + 1] for i in range(len(slots) - 1))
-                ):
-                    mark_group_chunk(
-                        chunk_items,
-                        "Kopplungsblock verletzt (nicht konsekutive Slots im selben Raum)",
-                    )
+        """Aktualisiert beide Farbgrundlagen in einem Durchlauf, auch für den Parkplatz."""
+        evaluator = ConflictEvaluator(self.exams, self.schedule, self.settings.constraints)
+        conflicts = {}
+        fair = {}
+        for item in self.schedule:
+            idx = item.ExamIdx
+            result = evaluator.evaluate(idx)
+            if result.level:
+                conflicts[idx] = (result.level, result.messages)
+            if result.fair:
+                fair[idx] = True
+        self.conflict_map = conflicts
+        self.fair_day_map = fair
 
     def evaluate_fair_day_distribution(self):
-        """
-        Ermittelt fr alle geplanten Prfungen (mit Raum != "" und validem SlotIndex),
-        ob fr deren Schler beide Prfungen spte Slots ergeben, sodass die Summe der
-        beiden Slotindizes strikt grer ist als der per Constraint gesetzte Schwellenwert.
-        Ergebnis in self.fair_day_map (ExamIdx -> True). Parkplatzprfungen werden ignoriert.
-        Falls Feature deaktiviert: Karte geleert.
-        """
-        try:
-            c = self.settings.constraints
-            if not getattr(c, "fair_day_distribution_enabled", False):
-                self.fair_day_map = {}
-                return
-            threshold = int(getattr(c, "fair_day_distribution_slotsum", 4))
-        except Exception:
-            self.fair_day_map = {}
-            return
+        """Die Tagesverteilung ist Teil der gemeinsamen Regelprüfung."""
+        self.evaluate_conflicts()
 
-        # Nur voll geplante Items (kein Parkplatz)
-        planned = [
-            it for it in (self.schedule or [])
-            if (it.Raum or "") != "" and it.Woche is not None and it.Tag is not None and it.SlotIndex is not None
-        ]
-        # Schueler -> Liste[(ExamIdx, SlotIndex)]
-        by_student: Dict[str, List[Tuple[int, int]]] = {}
-        for it in planned:
-            try:
-                by_student.setdefault(it.Schueler or "", []).append((int(it.ExamIdx), int(it.SlotIndex)))
-            except Exception:
-                continue
-        mark: Dict[int, bool] = {}
-        for sch, lst in by_student.items():
-            if len(lst) != 2:
-                continue  # Anforderungen: genau zwei Prfungen
-            try:
-                ssum = lst[0][1] + lst[1][1]
-            except Exception:
-                continue
-            if ssum > threshold:  # strikt grer
-                for ex_idx, _s in lst:
-                    mark[ex_idx] = True
-        self.fair_day_map = mark
+    def item_color(self, idx: int, default=COLOR_NORMAL):
+        level, messages = self.conflict_map.get(idx, (None, []))
+        return conflict_color(level, messages, self.fair_day_map.get(idx, False), default)
 
 # -------------------------
 # Tabelle/Modelle für Hauptansicht
@@ -2092,14 +2016,30 @@ class LeftModel(QAbstractTableModel):
                 return f"{begin_min//60:02d}:{begin_min%60:02d}"
         return None
 
+def drag_offsets(payload):
+    """Prüft die Auswahl und liefert die Slotabstände zur gegriffenen Prüfung."""
+    anchor = payload["ExamIdx"]
+    block = payload.get("block") or []
+    if not block:
+        return {anchor: 0}
+    origins = {entry["ExamIdx"]: entry["from"] for entry in block}
+    if anchor not in origins or len(origins) != len(block):
+        raise InvalidPlanChange("Ungültige Prüfungsauswahl")
+    week, day, slot, room = origins[anchor]
+    if any((w, d, r) != (week, day, room) for w, d, _, r in origins.values()):
+        raise InvalidPlanChange("Markierte Prüfungen müssen aus demselben Raum-Tagesblock stammen")
+    offsets = {idx: source[2] - slot for idx, source in origins.items()}
+    first = min(offsets.values())
+    if sorted(offsets.values()) != list(range(first, first + len(block))):
+        raise InvalidPlanChange("Markierte Prüfungen müssen zusammenhängend sein")
+    return offsets
+
+
 class RightModel(QAbstractTableModel):
     dropped = Signal(int, int, int, str)  # (row, col, exam_idx, reason)
-    current_drag_exam_idx: Optional[int] = None  # für Hover-Färbung
+    current_drag_exam_idx: Optional[int] = None  # gegriffene Prüfung des Blocks
     PARKING_ROOM_NAME = "Kein Raum zugewiesen"
-    # Subindex der im Parkplatz angeklickten Kachel fr den aktuellen Drag
-    current_drag_from_subindex: Optional[int] = None
     current_drag_block: Optional[Dict[str, Any]] = None
-
 
     def __init__(self, dc: DataController):
         super().__init__()
@@ -2109,6 +2049,10 @@ class RightModel(QAbstractTableModel):
 
     def _recalc(self):
         self.beginResetModel()
+        self._preview_payload = None
+        self._preview_colors = {}
+        self._preview_evaluator = None
+        self._exams = {ex.idx: ex for ex in self.dc.exams}
         self.student_name_collisions = _global_student_name_collisions(
             tuple((exam.Schueler or "").strip() for exam in self.dc.exams)
         )
@@ -2193,127 +2137,78 @@ class RightModel(QAbstractTableModel):
     def canDropMimeData(self, data, action, row, col, parent):
         return data.hasFormat("application/x-kollo-exam")
 
+    def _destinations(self, payload, target: ExamPosition) -> Dict[int, ExamPosition]:
+        """Nur technische Grenzen verhindern den Drop. Fachliche Konflikte bleiben zulässig."""
+        offsets = drag_offsets(payload)
+        if len(offsets) > 1 and tuple(payload["from"][:2]) != (target.week, target.day):
+            raise InvalidPlanChange("Verschieben ist nur innerhalb derselben Woche und desselben Tages möglich")
+        moves = {}
+        for idx, offset in offsets.items():
+            if idx not in self._exams:
+                raise InvalidPlanChange("Unbekannte Prüfung")
+            pos = target._replace(slot=target.slot + offset)
+            if not pos.room or not 0 <= pos.slot < self.dc.settings.time.n_slots:
+                raise InvalidPlanChange("Ziel liegt außerhalb des Plans")
+            occupied = self.cell_map.get(pos)
+            if occupied is not None and occupied not in offsets:
+                raise InvalidPlanChange("Ziel-Slot ist bereits belegt")
+            moves[idx] = pos
+        return moves
+
+    def _check_move(self, payload, target: ExamPosition) -> QColor:
+        """Je Zug und Ziel nur einmal rechnen, auch bei wiederholten Qt-Zeichenaufrufen."""
+        if payload is not self._preview_payload:
+            self._preview_payload = payload
+            self._preview_colors = {}
+            self._preview_evaluator = ConflictEvaluator(self.dc.exams, self.dc.schedule, self.dc.settings.constraints)
+        if target not in self._preview_colors:
+            try:
+                moves = self._destinations(payload, target)
+            except InvalidPlanChange:
+                color = COLOR_HARD_FORBIDDEN
+            else:
+                combined = ExamConflicts()
+                for idx in moves:
+                    result = self._preview_evaluator.evaluate(idx, moves)
+                    combined.hard.extend(result.hard)
+                    combined.soft.extend(result.soft)
+                    combined.fair |= result.fair
+                color = conflict_color(combined.level, combined.messages, combined.fair, COLOR_ALLOWED)
+            self._preview_colors[target] = color
+        return self._preview_colors[target]
+
     def dropMimeData(self, data, action, row, col, parent):
         if not data.hasFormat("application/x-kollo-exam"):
             return False
+        # Bereits beim ersten dataChanged nach dem Drop gelten die einzelnen Konfliktfarben.
+        RightModel.end_drag()
         try:
             payload = json.loads(bytes(data.data("application/x-kollo-exam")).decode("utf-8"))
-            ex_idx = payload["ExamIdx"]
-            block = payload.get("block") or [{"ExamIdx": ex_idx, "from": payload.get("from")}]
-
-            # Fallback: wenn row/col -1 sind, parent benutzen
             if row < 0 or col < 0:
-                if parent and parent.isValid():
-                    row = parent.row()
-                    col = parent.column()
-                else:
+                if not parent or not parent.isValid():
                     return False
-
-            # Schutz: Indexgrenzen
-            if not (0 <= row < len(self.rows)) or not (0 <= col < len(self.rooms)):
+                row, col = parent.row(), parent.column()
+            if not (0 <= row < len(self.rows) and 0 <= col < len(self.rooms)):
                 return False
-
-            to_w, to_d, to_s = self.rows[row]
-            to_room = self.rooms[col]
-
-            if payload.get("from") == ["PARKING"] and not payload.get("block"):
-                block_ids = [ex_idx]
-                is_block_move = False
-                destinations = [(ex_idx, to_s)]
-            else:
-                # Nur ein markierter, zusammenhängender Block desselben Raum-Tages darf gemeinsam wandern.
-                starts = [entry for entry in block if isinstance(entry.get("from"), (list, tuple)) and len(entry["from"]) == 4]
-                if len(starts) != len(block) or not starts:
-                    return False
-                source_week, source_day, source_room = starts[0]["from"][0], starts[0]["from"][1], starts[0]["from"][3]
-                if any(entry["from"][0] != source_week or entry["from"][1] != source_day or entry["from"][3] != source_room for entry in starts):
-                    self.dropped.emit(row, col, ex_idx, "Markierte Prüfungen müssen aus demselben Raum-Tagesblock stammen")
-                    return False
-                block_ids = [entry["ExamIdx"] for entry in starts]
-                is_block_move = len(block_ids) > 1
-                if ex_idx not in block_ids:
-                    return False
-                source_slots = [int(entry["from"][2]) for entry in starts]
-                if is_block_move and (len(set(source_slots)) != len(source_slots) or sorted(source_slots) != list(range(min(source_slots), max(source_slots) + 1))):
-                    self.dropped.emit(row, col, ex_idx, "Markierte Prüfungen müssen zusammenhängend sein")
-                    return False
-                if is_block_move and (to_w, to_d) != (source_week, source_day):
-                    self.dropped.emit(row, col, ex_idx, "Verschieben ist nur innerhalb derselben Woche und desselben Tages möglich")
-                    return False
-                anchor_slot = int(next(entry["from"][2] for entry in starts if entry["ExamIdx"] == ex_idx))
-                slot_delta = int(to_s) - anchor_slot
-                destinations = [
-                    (entry["ExamIdx"], int(entry["from"][2]) + slot_delta if is_block_move else int(to_s))
-                    for entry in starts
-                ]
-            if any(slot < 0 or slot >= self.dc.settings.time.n_slots for _, slot in destinations):
-                return False
-            for moving_id, target_slot in destinations:
-                occupied = self.cell_map.get((to_w, to_d, target_slot, to_room))
-                if occupied is not None and occupied not in block_ids:
-                    self.dropped.emit(row, col, ex_idx, "Nicht möglich: Ziel-Slot ist bereits belegt")
-                    return False
-
-            # Bestehende Regeln färben Ziele live; beim Drop blockiert ausschließlich Raumbelegung.
-            ok, hard_reason, soft_reasons = self._check_move(
-                ex_idx, to_w, to_d, to_s, to_room, ignore_exam_ids=set(block_ids), destinations=destinations
-            )
-
-            before_states = {}
-            after_states = {}
-            did = False
-            for it in self.dc.schedule:
-                if it.ExamIdx in block_ids:
-                    before_states[it.ExamIdx] = {"Woche": it.Woche, "Tag": it.Tag, "SlotIndex": it.SlotIndex, "Raum": it.Raum}
-                    target_slot = next(slot for moving_id, slot in destinations if moving_id == it.ExamIdx)
-                    it.Woche, it.Tag, it.SlotIndex, it.Raum = to_w, DAYS[to_d], target_slot, to_room
-                    self.dc.recompute_item_time(it)
-                    after_states[it.ExamIdx] = {"Woche": it.Woche, "Tag": it.Tag, "SlotIndex": it.SlotIndex, "Raum": it.Raum}
-                    did = True
-
-            self._recalc()
-            self.layoutChanged.emit()
-            # Nach Setzen: globale Konflikte berechnen und Views aktualisieren
-            self.dc.evaluate_conflicts()
-            # Faire Tagesverteilung neu bewerten
-            try:
-                self.dc.evaluate_fair_day_distribution()
-            except Exception:
-                pass
-            self.dc.dataChanged.emit()
-
-            # Undo/Redo: Move als Command erfassen (auch wenn Herkunft PARKING war)
-            try:
-                # Helper: Zustand eines Items im aktuellen Plan
-                if before_states != after_states:
-                    self.dc.push_command(MoveExamsCommand(before_states, after_states))
-            except Exception:
-                pass
-
-            if did:
-                # Statusmeldung auf Basis der Prüfergebnisse
-                if not is_block_move:
-                    state = self.dc.conflict_map.get(ex_idx)
-                    rule_messages = list(dict.fromkeys(state[1])) if state else []
-                    if rule_messages:
-                        self.dropped.emit(row, col, ex_idx, "Plaziert (Hinweis: " + "; ".join(rule_messages) + ")")
-                    else:
-                        self.dropped.emit(row, col, ex_idx, "Plaziert")
-                elif soft_reasons:
-                    self.dropped.emit(row, col, ex_idx, "Plaziert (Hinweis: " + "; ".join(soft_reasons) + ")")
-                else:
-                    self.dropped.emit(row, col, ex_idx, "Plaziert")
-                return True
-            else:
-                self.dropped.emit(row, col, ex_idx, "Keine Änderung vorgenommen")
-                return False
-        except Exception as e:
-            self.dropped.emit(row if row >= 0 else 0, col if col >= 0 else 0, -1, f"Fehler beim Verschieben: {e}")
+            target = ExamPosition(*self.rows[row], self.rooms[col])
+            moves = self._destinations(payload, target)
+            messages = self.dc.move_exams(moves)
+            message = "Platziert"
+            if messages:
+                message += " (Hinweis: " + "; ".join(messages) + ")"
+            self.dropped.emit(row, col, payload["ExamIdx"], message)
+            return True
+        except InvalidPlanChange as error:
+            self.dropped.emit(row, col, payload["ExamIdx"], f"Nicht möglich: {error}")
             return False
-        finally:
-            RightModel.current_drag_exam_idx = None
-            RightModel.current_drag_from_subindex = None
-            RightModel.current_drag_block = None
+        except Exception as error:
+            self.dropped.emit(row, col, -1, f"Fehler beim Verschieben: {error}")
+            return False
+
+    @classmethod
+    def end_drag(cls):
+        cls.current_drag_exam_idx = None
+        cls.current_drag_block = None
 
     def data(self, index, role):
         if not index.isValid():
@@ -2322,72 +2217,18 @@ class RightModel(QAbstractTableModel):
         room = self.rooms[index.column()]
         cell = self.cell_map.get((w, d, s, room))
 
+        if role == HIGHLIGHT_ROLE:
+            return self.dc.is_highlighted(self._exams.get(cell))
         if role == Qt.BackgroundRole:
-            # Permanente Konfliktfrbung: falls Item geplant ist
-            if room is not None and room != "" and cell is not None:
-                # Temporre violette Hervorhebung hat Vorrang vor Konflikt-/Hoverfarben
-                if self._is_highlighted(cell):
-                    return COLOR_HIGHLIGHT_VIOLET
-                state = self.dc.conflict_map.get(cell)
-                if state:
-                    level, msgs = state
-                    if level == "hard":
-                        return COLOR_HARD_FORBIDDEN
-                    if level == "soft":
-                        # Sonderfall: Start-im-2.-Slot als hellgelb hervorheben
-                        if PREFERRED_SLOT_WARNING in msgs and not has_subject_quota_warning(msgs):
-                            return COLOR_SOFT_SECOND_SLOT
-                    return COLOR_SOFT_WARN
-                # Keine Konfliktfarbe aktiv: ggf. faire Tagesverteilung einfärben
-                try:
-                    if getattr(self.dc, "fair_day_map", None) and self.dc.fair_day_map.get(cell, False):
-                        return COLOR_FAIR_DISTRIBUTION
-                except Exception:
-                    pass
-
-            drag_idx = RightModel.current_drag_exam_idx
-            if drag_idx is not None:
-                # Temporäre violette Hervorhebung hat Vorrang (auch im Hover)
-                if cell is not None and self._is_highlighted(cell):
-                    return COLOR_HIGHLIGHT_VIOLET
-
-                drag_block = RightModel.current_drag_block or {}
-                origin = drag_block.get("from")
-                if origin and len(drag_block.get("block", [])) > 1 and (w, d) != (origin[0], origin[1]):
-                    return COLOR_HARD_FORBIDDEN
-                destinations = None
-                if origin and len(drag_block.get("block", [])) > 1:
-                    delta = s - int(origin[2])
-                    destinations = [(entry["ExamIdx"], int(entry["from"][2]) + delta)
-                                    for entry in drag_block["block"]]
-                    ids = {exam_id for exam_id, _ in destinations}
-                    for _, target_slot in destinations:
-                        if target_slot < 0 or target_slot >= self.dc.settings.time.n_slots:
-                            return COLOR_HARD_FORBIDDEN
-                        occupied = self.cell_map.get((w, d, target_slot, room))
-                        if occupied is not None and occupied not in ids:
-                            return COLOR_HARD_FORBIDDEN
-                ok, hard_reason, soft_reasons = self._check_move(
-                    drag_idx, w, d, s, room,
-                    ignore_exam_ids={entry["ExamIdx"] for entry in drag_block.get("block", [])},
-                    destinations=destinations,
-                )
-                if not ok and hard_reason:
-                    return COLOR_HARD_FORBIDDEN
-                elif soft_reasons:
-                    # Hover-Farbgebung: gelb bei Start-im-2.-Slot, sonst orange
-                    if PREFERRED_SLOT_WARNING in soft_reasons and not has_subject_quota_warning(soft_reasons):
-                        return COLOR_SOFT_SECOND_SLOT
-                    return COLOR_SOFT_WARN
-                else:
-                  return COLOR_ALLOWED
-            return COLOR_NORMAL
+            if RightModel.current_drag_block is not None:
+                return self._check_move(RightModel.current_drag_block, ExamPosition(w, d, s, room))
+            return self.dc.item_color(cell) if cell is not None else COLOR_NORMAL
 
         if role == Qt.DisplayRole:
             ex_idx = cell
             if ex_idx is None:
                 return ""
-            ex = self._exam_by_idx(ex_idx)
+            ex = self._exams.get(ex_idx)
             if not ex:
                 return ""
             line1 = ex.Schueler or ""
@@ -2400,247 +2241,6 @@ class RightModel(QAbstractTableModel):
 
         return None
 
-    def _is_highlighted(self, exam_idx: int) -> bool:
-        #Prüft, ob der gegebene Exam-Block gem aktuellem Highlight-Modus gehighlighted werden soll.
-        mode = getattr(self.dc, "highlight_mode", None)
-        value = getattr(self.dc, "highlight_value", None)
-        if not mode or value is None:
-            return False
-        ex = self._exam_by_idx(exam_idx)
-        if not ex:
-            return False
-        if mode == "pruefer":
-            return (ex.Pruefer or "") == value
-        if mode == "beisitzer":
-            return (ex.Beisitzer or "") == value
-        if mode == "schueler":
-            return (ex.Schueler or "") == value
-        if mode == "fach":
-            # extrahiere Buchstabenteil des Fachs und vergleiche lower-case
-            # Annahme: Format Zahl+Buchstaben+Zahl, z. B. "3geo2"
-            f = (ex.Fach or "")
-            m = re.match(r"^\d*([A-Za-z]+)\d*$", f)
-            core = m.group(1).lower() if m else re.sub(r"\d+", "", f).lower()
-            return core == value
-        if mode == "search":
-            # UND-Suche über mehrere Felder (case-insensitive Contains, keine Normalisierung beim Fach)
-            try:
-                return exam_matches_criteria_caseins_contains(ex, value if isinstance(value, dict) else {})
-            except Exception:
-                return False
-        return False
-
-    def _exam_by_idx(self, idx: int) -> Optional[Exam]:
-        for ex in self.dc.exams:
-            if ex.idx == idx:
-                return ex
-        return None
-
-    def _check_move(self, exam_idx: int, to_w: int, to_d: int, to_s: int, to_room: str,
-                    ignore_exam_ids: Optional[Set[int]] = None,
-                    destinations: Optional[List[Tuple[int, int]]] = None) -> Tuple[bool, Optional[str], List[str]]:
-        ex = self._exam_by_idx(exam_idx)
-        if ex is None:
-            return False, "Unbekannte Prüfung", []
-        c = self.dc.settings.constraints
-        ignore_empty_beisitzer = bool(getattr(c, "ignore_empty_beisitzer", True))
-
-
-        # Ziel-Slot bereits belegt? (einzige Drop-Blockade)
-        if self.cell_map.get((to_w, to_d, to_s, to_room)) is not None:
-            occupied_idx = self.cell_map.get((to_w, to_d, to_s, to_room))
-            if occupied_idx != exam_idx and occupied_idx not in (ignore_exam_ids or set()):
-                return False, "Ziel-Slot ist bereits belegt", []
-
-        # No Exam Days (hart)
-        if c.hard_no_exam_days_enabled:
-            tok = f"{DAYS[to_d]}{to_w}"
-            if tok in (c.no_exam_days or []):
-                return False, f"Tag {tok} ist gesperrt", []
-
-        # Unavailability (hart): Prüfer/Beisitzer
-        if c.hard_unavailability:
-            una = c.unavailability or {}
-            if ex.Pruefer in una and f"{DAYS[to_d]}{to_w}" in una[ex.Pruefer]:
-                return False, f"Prüfer abwesend ({DAYS[to_d]}{to_w})", []
-            if ex.Beisitzer in una and f"{DAYS[to_d]}{to_w}" in una.get(ex.Beisitzer, []):
-                return False, f"Beisitzer abwesend ({DAYS[to_d]}{to_w})", []
-
-        # Ressourcen-Konflikte (hart)
-        for it in self.dc.schedule:
-            if it.Woche == to_w and it.Tag == DAYS[to_d] and it.SlotIndex == to_s and it.ExamIdx != exam_idx and it.ExamIdx not in (ignore_exam_ids or set()):
-                other = self._exam_by_idx(it.ExamIdx)
-                if other:
-                    if other.Schueler == ex.Schueler:
-                        return False, "Schülerkonflikt im gleichen Slot", []
-                    if other.Pruefer == ex.Pruefer:
-                        return False, "Prüferkonflikt im gleichen Slot", []
-                    # Beisitzer-Konflikte: leere Beisitzer optional ignorieren
-                    ex_b = ex.Beisitzer if ex.Beisitzer is not None else ""
-                    ot_b = other.Beisitzer if other.Beisitzer is not None else ""
-                    if not ignore_empty_beisitzer or (ex_b != "" and ot_b != ""):
-                        if ot_b == ex_b:
-                            return False, "Beisitzerkonflikt im gleichen Slot", []
-                    # Rollenübergreifend: nur nicht-leere Beisitzer vergleichen, falls Flag aktiv
-                    if not ignore_empty_beisitzer:
-                        if other.Pruefer == ex_b or ot_b == ex.Pruefer:
-                            return False, "Rollenbergreifender Konflikt im gleichen Slot", []
-                    else:
-                        if (ex_b != "" and other.Pruefer == ex_b) or (ot_b != "" and ot_b == ex.Pruefer):
-                            return False, "Rollenbergreifender Konflikt im gleichen Slot", []
-
-        # Pro Schüler/Woche genau 1 (hart), falls aktiviert
-        if c.hard_student_one_per_week:
-            same_week_count = 0
-            for it in self.dc.schedule:
-                if it.ExamIdx == exam_idx:
-                    continue
-                other = self._exam_by_idx(it.ExamIdx)
-                if other and other.Schueler == ex.Schueler and it.Woche is not None:
-                    if int(it.Woche) == int(to_w):
-                        same_week_count += 1
-            if same_week_count >= 1:
-                return False, f"Schüler hat bereits eine Prüfung in Woche {to_w}", []
-
-        # Mindestabstand gleiche/r Schüler/in (hart)
-        if c.hard_min_gap_days_same_student is not None:
-            req = int(c.hard_min_gap_days_same_student)
-            # 7 Tage pro Woche (inkl. Wochenende), exklusive Zählweise wie im CP-Snippet:
-            # Abstand = Anzahl Kalendertage zwischen den Prüfungstagen
-            ord_to = (to_w - 1) * 7 + to_d
-            for it in self.dc.schedule:
-                if it.ExamIdx == exam_idx:
-                    continue
-                other = self._exam_by_idx(it.ExamIdx)
-                if (
-                    other
-                    and other.Schueler == ex.Schueler
-                    and it.Woche is not None
-                    and it.Tag is not None
-                ):
-                    od = (int(it.Woche) - 1) * 7 + DAY_INDEX.get(it.Tag, 0)
-                    # Konsistent zu: abs(d1 - d2) >= a
-                    if abs(ord_to - od) < req:
-                        return False, "Mindestabstand Schüler verletzt", []
-
-        # Kopplungsprüfung mit denselben sortierten Teilblöcken wie im Solver.
-        if getattr(c, "hard_grouping_enabled", False) and to_room:
-            target_chunk = next(
-                (chunk for chunk in grouping_exam_chunks(self.dc.exams, c.grouping_block_size)
-                 if any(member.idx == exam_idx for member in chunk)),
-                [],
-            )
-            if len(target_chunk) > 1:
-                chunk_ids = {member.idx for member in target_chunk}
-                chunk_positions = [(int(to_w), DAYS[to_d], int(to_s), str(to_room))]
-                for item in self.dc.schedule:
-                    if (
-                        item.ExamIdx in chunk_ids
-                        and item.ExamIdx != exam_idx
-                        and item.Raum not in (None, "")
-                        and item.Woche is not None
-                        and item.Tag is not None
-                        and item.SlotIndex is not None
-                    ):
-                        chunk_positions.append((
-                            int(item.Woche), str(item.Tag), int(item.SlotIndex), str(item.Raum)
-                        ))
-
-                if len(chunk_positions) > 1:
-                    day_pairs = {(week, day) for week, day, _, _ in chunk_positions}
-                    rooms = {room for _, _, _, room in chunk_positions}
-                    slots = sorted(slot for _, _, slot, _ in chunk_positions)
-                    if len(day_pairs) > 1 or len(rooms) != 1:
-                        return False, "Kopplungsblock verletzt (Gruppierung)", []
-                    if (
-                        len(set(slots)) != len(chunk_positions)
-                        or any(slots[i] + 1 != slots[i + 1] for i in range(len(slots) - 1))
-                    ):
-                        return False, "Kopplungsblock verletzt (Gruppierung)", []
-
-        # Zähle die Einsätze am Ziel und die Prüfungstage nach dem Verschieben.
-        placements = destinations or [(exam_idx, to_s)]
-        moved_ids = {moving_id for moving_id, _ in placements}
-        target_day = (to_w, DAYS[to_d])
-        daily_counts = defaultdict(int)
-        quota_counts = defaultdict(int)
-        for moving_id, slot in placements:
-            moving_exam = self._exam_by_idx(moving_id)
-            if moving_exam is not None:
-                for person in K.exam_staff(moving_exam.Pruefer, moving_exam.Beisitzer):
-                    daily_counts[person] += 1
-                if c.subject_quotas:
-                    subject = K.subject_core(moving_exam.Fach)
-                    if subject in c.subject_quotas:
-                        quota_counts[to_w, to_d, slot, subject] += 1
-        days_by_person = {person: {target_day} for person in daily_counts}
-        check_day_limit = c.hard_max_days_per_teacher_enabled and c.hard_max_days_per_teacher_K is not None
-        for it in self.dc.schedule:
-            if it.ExamIdx in moved_ids or not it.Raum or it.Woche is None or it.Tag not in DAYS or it.SlotIndex is None:
-                continue
-            day = (int(it.Woche), it.Tag)
-            if day != target_day and not check_day_limit:
-                continue
-            other = self._exam_by_idx(it.ExamIdx)
-            if other is None:
-                continue
-            if quota_counts and day == target_day:
-                key = (to_w, to_d, int(it.SlotIndex), K.subject_core(other.Fach))
-                if key in quota_counts:
-                    quota_counts[key] += 1
-            for person in K.exam_staff(other.Pruefer, other.Beisitzer).intersection(days_by_person):
-                days_by_person[person].add(day)
-                if day == target_day:
-                    daily_counts[person] += 1
-
-        soft = [
-            f"{SUBJECT_QUOTA_WARNING} ({subject}, Slot {slot + 1})"
-            for _, _, slot, subject in sorted(K.subject_quota_overages(quota_counts, c.subject_quotas))
-        ]
-        for person in sorted(daily_counts):
-            if check_day_limit:
-                limit = c.max_days_by_teacher.get(person, c.hard_max_days_per_teacher_K)
-                if len(days_by_person[person]) > limit:
-                    return False, f"{person}: maximale Zahl an Prüfungstagen überschritten (>{limit})", []
-            limit = c.max_per_day_by_teacher.get(person, c.default_max_per_day)
-            if daily_counts[person] > limit:
-                soft.append(f"{person}: maximale Prüfungen pro Tag überschritten (>{limit})")
-        
-        # Start im 2. Slot (weich)
-        if c.soft_prefer_second_slot_start:
-            moved_exams = {}
-            for moving_id, slot in placements:
-                moving_exam = self._exam_by_idx(moving_id)
-                if moving_exam is not None:
-                    moved_exams[slot] = moving_exam
-
-            for slot, moving_exam in moved_exams.items():
-                previous_exam = moved_exams.get(slot - 1)
-                if previous_exam is None:
-                    previous_id = self.cell_map.get((to_w, to_d, slot - 1, to_room))
-                    if previous_id is not None and previous_id not in moved_ids:
-                        previous_exam = self._exam_by_idx(previous_id)
-                previous_subject = K.subject_core(previous_exam.Fach) if previous_exam is not None else None
-                if starts_outside_preferred_slot(slot, moving_exam, previous_subject, c, daily_counts):
-                    soft.append(PREFERRED_SLOT_WARNING)
-                    break
-
-        # gewünschter Abstand gleiche/r Schüler/in (weich)
-        if c.soft_desired_gap_days_same_student is not None:
-            desired = int(c.soft_desired_gap_days_same_student)
-            # 7 Tage pro Woche (inkl. Wochenende), exklusive Zählweise
-            ord_to = (to_w - 1) * 7 + to_d
-            for it in self.dc.schedule:
-                if it.ExamIdx == exam_idx:
-                    continue
-                other = self._exam_by_idx(it.ExamIdx)
-                if other and other.Schueler == ex.Schueler and it.Woche is not None and it.Tag is not None:
-                    od = (int(it.Woche) - 1) * 7 + DAY_INDEX.get(it.Tag, 0)
-                    if abs(ord_to - od) < desired:
-                        soft.append("geringer Schülerabstand")
-                        break
-
-        return True, None, soft
 
 # -------------------------
 # Delegates
@@ -2670,6 +2270,19 @@ class LeftDelegate(QStyledItemDelegate):
                 painter.drawLine(opt.rect.left(), y, opt.rect.right(), y)
         painter.restore()
 
+def _draw_exam_frames(painter: QPainter, option: QStyleOptionViewItem, index: QModelIndex):
+    """Auswahl außen, Suchtreffer bei gleichzeitiger Auswahl weiter innen markieren."""
+    selected = bool(option.state & QStyle.State_Selected)
+    painter.setBrush(Qt.NoBrush)
+    if selected:
+        painter.setPen(QPen(QColor(0, 105, 210), 3))
+        painter.drawRect(option.rect.adjusted(2, 2, -2, -2))
+    if index.data(HIGHLIGHT_ROLE):
+        inset = 5 if selected else 2
+        painter.setPen(QPen(COLOR_HIGHLIGHT_VIOLET, 2 if selected else 3))
+        painter.drawRect(option.rect.adjusted(inset, inset, -inset, -inset))
+
+
 class RightDelegate(QStyledItemDelegate):
     def __init__(self, dc: DataController, parent=None):
         super().__init__(parent)
@@ -2677,72 +2290,33 @@ class RightDelegate(QStyledItemDelegate):
         self.font = FONT_BLOCK
 
     def paint(self, painter: QPainter, option: QStyleOptionViewItem, index: QModelIndex):
+        if not index.isValid():
+            return
         painter.save()
         opt = QStyleOptionViewItem(option)
         self.initStyleOption(opt, index)
         model: RightModel = index.model()
-        drag_block = RightModel.current_drag_block or {}
-        dragged_ids = {entry.get("ExamIdx") for entry in drag_block.get("block", [])}
-        cell_exam_idx = None
-        if hasattr(model, "rows") and hasattr(model, "rooms") and index.isValid():
-            w, d, s = model.rows[index.row()]
-            room = model.rooms[index.column()]
-            cell_exam_idx = model.cell_map.get((w, d, s, room))
-        if cell_exam_idx in dragged_ids:
-            # Der aktuell gegriffene Slot bleibt klar sichtbar; die übrigen
-            # markierten Prüfungen treten während des Ziehens zurück.
-            opacity = 1.0 if cell_exam_idx == RightModel.current_drag_exam_idx else 0.10
-            painter.setOpacity(opacity)
-        bg = index.data(Qt.BackgroundRole)
-        if isinstance(bg, QColor):
-            painter.fillRect(opt.rect, bg)
-            if bg == COLOR_ALLOWED:
-                pen = painter.pen()
-                pen.setColor(QColor(80, 160, 80))
-                pen.setWidth(2)
-                painter.setPen(pen)
-                painter.drawRect(opt.rect.adjusted(1, 1, -1, -1))
-        else:
-            painter.fillRect(opt.rect, COLOR_NORMAL)
-
-        painter.setOpacity(1.0)
-        painter.setFont(self.font)
-        painter.setPen(Qt.black)
-        if not hasattr(model, "rows") or not hasattr(model, "rooms") or not index.isValid():
-            painter.restore()
-            return
         w, d, s = model.rows[index.row()]
         room = model.rooms[index.column()]
-
-        # Raum-Zellen zeichnen; der Schülername bleibt Teil derselben Zelle.
-        _draw_exam_block(
-            painter,
-            opt.rect,
-            index.data(Qt.DisplayRole) or "",
-            getattr(model, "student_name_collisions", frozenset()),
-        )
-
-        # Abschlusslinie nach letztem Slot eines Tages
-        try:
-            if s == self.dc.settings.time.n_slots - 1:
-                y = opt.rect.bottom()
-                pen = painter.pen()
-                pen.setColor(QColor(0, 0, 0))
-                pen.setWidth(1)
-                painter.setPen(pen)
-                painter.drawLine(opt.rect.left(), y, opt.rect.right(), y)
-        except Exception:
-            pass
-
-        # Der Delegate zeichnet den Zellinhalt selbst und übermalt damit den
-        # standardmäßigen Qt-Auswahlhintergrund. Auswahl deshalb sichtbar umranden.
-        if opt.state & QStyle.State_Selected:
-            pen = painter.pen()
-            pen.setColor(QColor(0, 105, 210))
-            pen.setWidth(3)
-            painter.setPen(pen)
+        cell = model.cell_map.get((w, d, s, room))
+        bg = index.data(Qt.BackgroundRole)
+        painter.fillRect(opt.rect, bg)
+        if bg == COLOR_ALLOWED:
             painter.setBrush(Qt.NoBrush)
-            painter.drawRect(opt.rect.adjusted(2, 2, -2, -2))
+            painter.setPen(QPen(QColor(80, 160, 80), 2))
+            painter.drawRect(opt.rect.adjusted(1, 1, -1, -1))
+
+        # Bei überlappenden Zielen nur den alten Text, nie die Vorschaufarbe abblenden.
+        block = (RightModel.current_drag_block or {}).get("block", [])
+        if cell != RightModel.current_drag_exam_idx and any(entry["ExamIdx"] == cell for entry in block):
+            painter.setOpacity(0.10)
+        _draw_exam_block(painter, opt.rect, index.data(Qt.DisplayRole) or "", model.student_name_collisions)
+        painter.setOpacity(1.0)
+        if s == self.dc.settings.time.n_slots - 1:
+            y = opt.rect.bottom()
+            painter.setPen(QPen(Qt.black, 1))
+            painter.drawLine(opt.rect.left(), y, opt.rect.right(), y)
+        _draw_exam_frames(painter, opt, index)
         painter.restore()
 
 #-------------------------
@@ -2754,7 +2328,7 @@ class ParkingModel(QAbstractTableModel):
     - 1 Spalte, beliebig viele Zeilen
     - Zeigt alle ScheduleItems mit Raum == "" (leer) als Kacheln
     - Drag erlaubt (herausziehen), Drop erlaubt (zurück parken), aber kein Re-Sortieren erzwungen
-    - Drop in Parkplatz: keine Prüfungen (immer okay)
+    - Auch hier werden unvollständige Kopplungsblöcke markiert.
     """
     dropped = Signal(str)  # status message
 
@@ -2769,6 +2343,7 @@ class ParkingModel(QAbstractTableModel):
 
     def _recalc(self):
         self.beginResetModel()
+        self._exams = {ex.idx: ex for ex in self.dc.exams}
         self.student_name_collisions = _global_student_name_collisions(
             tuple((exam.Schueler or "").strip() for exam in self.dc.exams)
         )
@@ -2817,6 +2392,7 @@ class ParkingModel(QAbstractTableModel):
             payload = {"ExamIdx": ex_idx, "from": ("PARKING",)}
             md.setData("application/x-kollo-exam", QByteArray(json.dumps(payload).encode("utf-8")))
             RightModel.current_drag_exam_idx = ex_idx
+            RightModel.current_drag_block = payload
             break
         return md
 
@@ -2829,62 +2405,21 @@ class ParkingModel(QAbstractTableModel):
     def dropMimeData(self, data, action, row, col, parent):
         if not data.hasFormat("application/x-kollo-exam"):
             return False
+        RightModel.end_drag()
         try:
             payload = json.loads(bytes(data.data("application/x-kollo-exam")).decode("utf-8"))
-            ex_idx = payload.get("ExamIdx")
-            if ex_idx is None:
-                return False
-            # Drop in Parkplatz ist immer erlaubt. Wir setzen Raum = "".
-            did = False
-            # Undo: BEFORE-State aus aktuellem Plan ermitteln
-            def find_item_state(dc: DataController, exam_idx: int) -> Dict[str, Any]:
-                for it in dc.schedule:
-                    if it.ExamIdx == exam_idx:
-                        return {
-                            "Woche": it.Woche, "Tag": it.Tag, "SlotIndex": it.SlotIndex,
-                            "Uhrzeit": getattr(it, "Uhrzeit", None), "Raum": it.Raum
-                        }
-                return {"Woche": None, "Tag": None, "SlotIndex": None, "Uhrzeit": None, "Raum": ""}
-            before_state = find_item_state(self.dc, ex_idx)
-            
-            for it in self.dc.schedule:
-                if it.ExamIdx == ex_idx:
-                    # Punkt 3: Im Parkplatz darf kein Slot/Tag/Woche/Uhrzeit belegt bleiben
-                    it.Raum = ""
-                    it.Woche = None
-                    it.Tag = None
-                    it.SlotIndex = None
-                    # Uhrzeit konsistent auf None setzen
-                    self.dc.recompute_item_time(it)  # setzt auf None bei fehlenden Indizes
-                    did = True
-                    break
-            if did:
-                # AFTER-State: Parkplatz-Zustand
-                after_state = {"Woche": None, "Tag": None, "SlotIndex": None, "Uhrzeit": None, "Raum": ""}
-                # Zuerst globale Konflikte neu bewerten, dann Modelle/View aktualisieren
-                self.dc.evaluate_conflicts()
-                try:
-                    self.dc.evaluate_fair_day_distribution()
-                except Exception:
-                    pass
-                self._recalc()
-                self.layoutChanged.emit()
-                self.dc.dataChanged.emit()
-                # Undo/Redo: MoveCommand pushen
-                try:
-                    if before_state != after_state:
-                        self.dc.push_command(MoveExamCommand(ex_idx, before_state, after_state))
-                    self.dc.uiRefreshRequested.emit()  # neu: UI soll Actions/Views sofort aktualisieren
-                except Exception:
-                    pass
-                self.dropped.emit("In Parkplatz verschoben")
-                return True
+            messages = self.dc.move_exams({idx: None for idx in drag_offsets(payload)})
+            message = "In Parkplatz verschoben"
+            if messages:
+                message += " (Hinweis: " + "; ".join(messages) + ")"
+            self.dropped.emit(message)
+            return True
+        except InvalidPlanChange as error:
+            self.dropped.emit(f"Nicht möglich: {error}")
             return False
-        except Exception as e:
-            self.dropped.emit(f"Fehler beim Parken: {e}")
+        except Exception as error:
+            self.dropped.emit(f"Fehler beim Parken: {error}")
             return False
-        finally:
-            RightModel.current_drag_exam_idx = None
 
     def data(self, index, role):
         if not index.isValid():
@@ -2893,18 +2428,12 @@ class ParkingModel(QAbstractTableModel):
         if ex_idx is None:
             return None
             
+        if role == HIGHLIGHT_ROLE:
+            return self.dc.is_highlighted(self._exams.get(ex_idx))
         if role == Qt.BackgroundRole:
-            # Temporäre violette Hervorhebung hat Vorrang
-            if self._is_highlighted(ex_idx):
-                return COLOR_HIGHLIGHT_VIOLET
-            return COLOR_NORMAL
-            
+            return self.dc.item_color(ex_idx)
         if role == Qt.DisplayRole:
-            ex = None
-            for e in self.dc.exams:
-                if e.idx == ex_idx:
-                    ex = e
-                    break
+            ex = self._exams.get(ex_idx)
             if not ex:
                 return ""
             line1 = ex.Schueler or ""
@@ -2915,28 +2444,7 @@ class ParkingModel(QAbstractTableModel):
             return FONT_BLOCK
         return None
 
-    def _is_highlighted(self, exam_idx: int) -> bool:
-        mode = getattr(self.dc, "highlight_mode", None)
-        value = getattr(self.dc, "highlight_value", None)
-        if not mode or value is None:
-            return False
-        # Exam-Daten ermitteln
-        ex = next((e for e in self.dc.exams if e.idx == exam_idx), None)
-        if not ex:
-            return False
-        if mode == "pruefer":
-            return (ex.Pruefer or "") == value
-        if mode == "beisitzer":
-            return (ex.Beisitzer or "") == value
-        if mode == "schueler":
-            return (ex.Schueler or "") == value
-        if mode == "fach":
-            f = (ex.Fach or "")
-            m = re.match(r"^\d*([A-Za-z]+)\d*$", f)
-            core = m.group(1).lower() if m else re.sub(r"\d+", "", f).lower()
-            return core == value
-        return False
-        
+
 class ParkingDelegate(QStyledItemDelegate):
     def __init__(self, dc: DataController, parent=None):
         super().__init__(parent)
@@ -2947,19 +2455,8 @@ class ParkingDelegate(QStyledItemDelegate):
         painter.save()
         opt = QStyleOptionViewItem(option)
         self.initStyleOption(opt, index)
-        # Hintergrund aus Model übernehmen (inkl. Highlight-Farbe)
-        bg = index.data(Qt.BackgroundRole)
-        if isinstance(bg, QColor):
-            painter.fillRect(opt.rect, bg)
-            # Optionaler grüner Rahmen wie im RightDelegate bei "erlaubt"
-            if bg == COLOR_ALLOWED:
-                pen = painter.pen()
-                pen.setColor(QColor(80, 160, 80))
-                pen.setWidth(2)
-                painter.setPen(pen)
-                painter.drawRect(opt.rect.adjusted(1, 1, -1, -1))
-        else:
-            painter.fillRect(opt.rect, COLOR_NORMAL)
+        painter.fillRect(opt.rect, index.data(Qt.BackgroundRole) or COLOR_NORMAL)
+        painter.setBrush(Qt.NoBrush)
 
         # Kachelrahmen
         pen = painter.pen()
@@ -2976,7 +2473,7 @@ class ParkingDelegate(QStyledItemDelegate):
             getattr(index.model(), "student_name_collisions", frozenset()),
         )
 
-        # Keine Tagesabschlusslinie im Parkplatz
+        _draw_exam_frames(painter, opt, index)
         painter.restore()
 
     def sizeHint(self, option: QStyleOptionViewItem, index: QModelIndex):
@@ -3130,9 +2627,7 @@ class DragTableView(QTableView):
         try:
             super().startDrag(supportedActions)
         finally:
-            RightModel.current_drag_exam_idx = None
-            RightModel.current_drag_from_subindex = None
-            RightModel.current_drag_block = None
+            RightModel.end_drag()
             self.model().dc.uiRefreshRequested.emit()
 
 
@@ -3352,9 +2847,7 @@ class MainWindow(QMainWindow):
 
         # Signale
         rm.dropped.connect(self.on_drop_result)
-        # Optional: Parkplatz-Meldungen nicht in die Statusleiste, um Drop-Meldungen nicht zu verdrängen
-        # self.parkingModel.dropped.connect(lambda msg: self.statusBar().showMessage(msg, 3000))
-        self.parkingModel.dropped.connect(lambda msg: None)
+        self.parkingModel.dropped.connect(lambda msg: self.statusBar().showMessage(msg, 3000))
         self.dc.dataChanged.connect(self.refresh_views)
         # Nach jeder Datenänderung Zählung aktualisieren
         self.dc.dataChanged.connect(self._update_day_counts_label)
@@ -4198,11 +3691,6 @@ class MainWindow(QMainWindow):
             self.dc.settings.constraints = new_c
             # Nach dem Übernehmen der Constraints: Konflikte neu bewerten und Anzeige aktualisieren
             self.dc.evaluate_conflicts()
-            # Faire Tagesverteilung neu bewerten
-            try:
-                self.dc.evaluate_fair_day_distribution()
-            except Exception:
-                pass
             self.dc.dataChanged.emit()
             self.refresh_views()
             # Dirty-Flag nur setzen, wenn sich etwas geändert hat
@@ -4347,8 +3835,6 @@ class MainWindow(QMainWindow):
         self.dc.clear_history()
         # Nach Solverlauf Konflikte berechnen
         self.dc.evaluate_conflicts()
-        # Faire Tagesverteilung neu bewerten
-        self.dc.evaluate_fair_day_distribution()
         self.dc.dataChanged.emit()
         parked_count = sum(not item.Raum for item in self.dc.schedule)
         self.dc.status(f"Zuteilung abgeschlossen: {len(self.dc.schedule) - parked_count} Prüfungen mit Raum, "
@@ -4440,7 +3926,6 @@ class MainWindow(QMainWindow):
         # Nach Undo/Redo: Konflikte neu, Views aktualisieren, Status zeigen
         self.dc.clear_highlight()
         self.dc.evaluate_conflicts()
-        self.dc.evaluate_fair_day_distribution()
         # Sicherstellen, dass alle geplanten Items eine konsistente Uhrzeit haben
         try:
             for it in getattr(self.dc, "schedule", []) or []:
@@ -4584,11 +4069,6 @@ class MainWindow(QMainWindow):
 
     def on_drop_result(self, row: int, col: int, exam_idx: int, msg: str):
         self.statusBar().showMessage(msg, 5000)
-        # Nach einem erfolgreichen Move: temporre Hervorhebung deaktivieren
-        self.dc.clear_highlight()
-        self.dc.evaluate_conflicts()
-        self.dc.evaluate_fair_day_distribution()
-        self.dc.dataChanged.emit()
         self._update_undo_redo_actions()
         # Zählung aktualisieren
         self._update_day_counts_label()
@@ -4698,11 +4178,6 @@ class MainWindow(QMainWindow):
             self.parkingView.setColumnWidth(i, 160)
         self._refresh_workload_table()
         self._update_undo_redo_actions()
-        # Nach Refresh auch faire Tagesverteilung neu bewerten (falls UI-nderungen vorher)
-        try:
-            self.dc.evaluate_fair_day_distribution()
-        except Exception:
-            pass
         # Nach Refresh sicherstellen, dass das Dateiname-Label dem aktuellen Pfad entspricht
         self._update_file_label()
         # Zählung aktualisieren
@@ -4842,8 +4317,7 @@ class MainWindow(QMainWindow):
             self.dc.highlight_mode = "schueler"
             self.dc.highlight_value = ex.Schueler
         elif chosen == act_fach and ex.Fach:
-            m = re.match(r"^\d*([A-Za-z]+)\d*$", ex.Fach)
-            core = m.group(1).lower() if m else re.sub(r"\d+", "", ex.Fach).lower()
+            core = K.subject_core(ex.Fach)
             if core:
                 self.dc.highlight_mode = "fach"
                 self.dc.highlight_value = core
@@ -5073,8 +4547,7 @@ class MainWindow(QMainWindow):
             self.dc.highlight_mode = "schueler"
             self.dc.highlight_value = ex.Schueler
         elif chosen == act_fach and ex.Fach:
-            m = re.match(r"^\d*([A-Za-z]+)\d*$", ex.Fach)
-            core = m.group(1).lower() if m else re.sub(r"\d+", "", ex.Fach).lower()
+            core = K.subject_core(ex.Fach)
             if core:
                 self.dc.highlight_mode = "fach"
                 self.dc.highlight_value = core
@@ -5893,11 +5366,6 @@ class ExamsDialog(QDialog):
                     s.Beisitzer = item.text()
         # Live-Konfliktbewertung (Beisitzer leer -> keine Prüfung/keine Färbung extra)
         self.dc.evaluate_conflicts()
-        # Faire Tagesverteilung neu bewerten
-        try:
-            self.dc.evaluate_fair_day_distribution()
-        except Exception:
-            pass
         # K2 (Beisitzer-Zählung) aktualisieren, wenn der Beisitzer geändert wurde
         try:
             if col == 6:
@@ -5924,35 +5392,18 @@ class ExamsDialog(QDialog):
             pass
 
     def apply_row_colors(self):
-        """
-        Färbt Beisitzer-Felder (Spalte 5) je nach Konfliktstatus:
-        - leer: Standard
-        - hard: rot, soft: orange, sonst hellgrün
-        """
-        for r in range(self.model.rowCount()):
-            try:
-                exam_idx = int(self.model.item(r, 0).text())
-            except Exception:
-                continue
-            be_item = self.model.item(r, 6)
-            if not be_item:
-                continue
-            be_txt = be_item.text().strip() if be_item.text() else ""
-            if be_txt == "":
-                # leere Beisitzer ignorieren
-                be_item.setBackground(QColor(255, 255, 255))
-                continue
-            state = self.dc.conflict_map.get(exam_idx)
-            if not state or state[0] is None:
-                be_item.setBackground(COLOR_ALLOWED)  # konfliktfrei -> grün
-            else:
-                level, _msgs = state
-                if level == "hard":
-                    be_item.setBackground(COLOR_HARD_FORBIDDEN)
-                elif level == "soft":
-                    be_item.setBackground(COLOR_SOFT_WARN)
-                else:
-                    be_item.setBackground(QColor(255, 255, 255))
+        """Die Hintergrundfarbe darf keinen neuen Bearbeitungs- oder Undo-Schritt auslösen."""
+        previous = getattr(self, "_in_programmatic_change", False)
+        self._in_programmatic_change = True
+        try:
+            for row in range(self.model.rowCount()):
+                exam_idx = int(self.model.item(row, 0).text())
+                be_item = self.model.item(row, 6)
+                color = self.dc.item_color(exam_idx, COLOR_ALLOWED) if be_item.text().strip() else COLOR_NORMAL
+                be_item.setBackground(color)
+        finally:
+            self._in_programmatic_change = previous
+
 
 class _ExamsTabDelegate(QStyledItemDelegate):
     """Bearbeitet Tab für die Ausschusstabelle.
