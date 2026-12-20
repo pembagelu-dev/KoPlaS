@@ -1,4 +1,4 @@
-Version = "1.2.11 (Build 83)"
+Version = "1.2.11 (Build 88)"
 
 import sys
 import os
@@ -47,6 +47,7 @@ WEEKS = [1, 2]
 PREFERRED_SLOT_WARNING = "Start nicht im 2. Slot"
 SUBJECT_QUOTA_WARNING = "Fachkontingent überschritten"
 STUDENT_GAP_WARNING = "geringer Schülerabstand"
+FAIR_DAY_WARNING = "Beide Prüfungen liegen spät am Tag"
 
 
 def has_subject_quota_warning(reasons):
@@ -90,6 +91,8 @@ COLOR_ALLOWED = QColor(220, 255, 220)         # hellgrün
 COLOR_NORMAL = QColor(255, 255, 255)
 COLOR_SOFT_SECOND_SLOT = QColor(255, 255, 200)  # hellgelb für "Start im 2. Slot"
 HIGHLIGHT_ROLE = Qt.UserRole + 1
+CONFLICT_STATUS_ROLE = Qt.UserRole + 2
+NTA_ROLE = Qt.UserRole + 3
 COLOR_HIGHLIGHT_VIOLET = QColor(145, 52, 200)  # Rahmen für Suche und Hervorhebung
 COLOR_FAIR_DISTRIBUTION = QColor(210, 235, 255)  # hellblau für späte Doppelprüfungen (faire Tagesverteilung)
 
@@ -154,6 +157,9 @@ def _global_student_name_collisions(student_names: Tuple[str, ...]) -> frozenset
     return frozenset(EXP.collect_global_lastname_collisions(rows))
 
 
+MAX_NAME_FONT_REDUCTION = 2
+
+
 def _student_name_for_block(full_name: str, available_width: float, base_font: QFont,
                             available_height: float, paint_device,
                             collision_lastnames: Set[str]) -> Tuple[str, QFont]:
@@ -164,7 +170,7 @@ def _student_name_for_block(full_name: str, available_width: float, base_font: Q
         base_size = float(base_font.pointSize() or 9)
 
     fonts = []
-    for reduction in range(3):
+    for reduction in range(MAX_NAME_FONT_REDUCTION + 1):
         font = QFont(base_font)
         font.setPointSizeF(max(1.0, base_size - reduction))
         fonts.append(font)
@@ -207,7 +213,31 @@ def _wrapped_block_line_height(text: str, font: QFont, width: float, paint_devic
     return max(metrics.lineSpacing(), bounds.height())
 
 
-def _draw_exam_block(painter: QPainter, rect, text: str, collision_lastnames: Set[str]) -> None:
+def _topic_with_nta(topic: str, nta_text: str, width: float, available_height: float,
+                    font: QFont, paint_device) -> str:
+    """Nur die letzte Themenzeile braucht beidseitig Platz für den NTA."""
+    metrics = QFontMetricsF(font, paint_device)
+    last_width = max(1.0, width - 2 * (metrics.horizontalAdvance(nta_text) + 4.0))
+    if metrics.horizontalAdvance(topic) <= last_width:
+        return topic
+
+    # Bei genug Höhe die erste Themenzeile in voller Breite nutzen.
+    min_font = QFont(font)
+    min_font.setPointSizeF(max(1.0, font.pointSizeF() - MAX_NAME_FONT_REDUCTION))
+    if available_height >= QFontMetricsF(min_font, paint_device).lineSpacing() + 2 * metrics.lineSpacing():
+        split = 0
+        for space in re.finditer(r"\s+", topic):
+            if metrics.horizontalAdvance(topic[:space.start()]) > width:
+                break
+            split = space.end()
+        if split:
+            last = metrics.elidedText(topic[split:], Qt.ElideRight, last_width)
+            return f"{topic[:split].rstrip()}\n{last}"
+    return metrics.elidedText(topic, Qt.ElideRight, last_width)
+
+
+def _draw_exam_block(painter: QPainter, rect, text: str, collision_lastnames: Set[str],
+                     nta: Optional[int] = None) -> None:
     """Zeichnet drei Informationszeilen getrennt, aber innerhalb derselben Zelle."""
     lines = (text or "").split("\n", 2)
     lines = (lines + [""] * (3 - len(lines)))[:3]
@@ -216,6 +246,10 @@ def _draw_exam_block(painter: QPainter, rect, text: str, collision_lastnames: Se
     width = max(1.0, float(rect.width()) - 16.0)
     meta_font = QFont(base_font)
     participation_height = _wrapped_block_line_height(participation, meta_font, width, painter.device())
+    nta_text = f"{nta}%" if nta and nta > 0 else ""
+    if nta_text:
+        topic = _topic_with_nta(topic, nta_text, width, rect.height() - participation_height,
+                                meta_font, painter.device())
     topic_height = _wrapped_block_line_height(topic, meta_font, width, painter.device())
     student, student_font = _student_name_for_block(
         student,
@@ -253,6 +287,9 @@ def _draw_exam_block(painter: QPainter, rect, text: str, collision_lastnames: Se
             line,
         )
         top += line_height
+    if nta_text:
+        painter.drawText(QRectF(rect).adjusted(8, 0, -8, -5),
+                         Qt.AlignRight | Qt.AlignBottom | Qt.TextSingleLine, nta_text)
     painter.restore()
 
 
@@ -390,6 +427,17 @@ class ExamConflicts:
     def messages(self) -> List[str]:
         return list(dict.fromkeys(self.hard + self.soft))
 
+    @property
+    def status_text(self) -> str:
+        groups = []
+        if self.hard:
+            groups.append("Hart – " + " · ".join(dict.fromkeys(self.hard)))
+        if self.soft:
+            groups.append("Weich – " + " · ".join(dict.fromkeys(self.soft)))
+        if self.fair:
+            groups.append("Hinweis – " + FAIR_DAY_WARNING)
+        return "  |  ".join(groups)
+
 
 class ConflictEvaluator:
     """Indizes eines Planstands. Eine Vorschau überschreibt nur die bewegten Positionen."""
@@ -429,7 +477,7 @@ class ConflictEvaluator:
         if not planned:
             return None
         if len(planned) != len(positions):
-            return "Kopplungsblock unvollständig (Prüfungen im Parkplatz)"
+            return "Kopplungsblock unvollständig (Prüfungen in der Ablage)"
         if len({(pos.week, pos.day) for pos in planned}) != 1:
             return "Kopplungsblock verletzt (Gruppierung)"
         slots = sorted(pos.slot for pos in planned)
@@ -798,37 +846,29 @@ class MoveExamsCommand(BaseCommand):
 class EditExamFieldCommand(BaseCommand):
     def __init__(self, exam_idx: int, field_name: str, before_val: Any, after_val: Any):
         self.exam_idx = exam_idx
-        self.field_name = field_name  # "Thema" | "Beisitzer" | "NTA"
+        self.field_name = field_name  # "Thema" | "Pruefer" | "Beisitzer" | "NTA"
         self.before_val = before_val
         self.after_val = after_val
-    def _set_exam_field(self, ex: Exam, val: Any):
-        if self.field_name == "Thema":
-            ex.Thema = val
-        elif self.field_name == "Pruefer":
-            ex.Pruefer = val
-        elif self.field_name == "Beisitzer":
-            ex.Beisitzer = val
-        elif self.field_name == "NTA":
-            try:
-                ex.NTA = int(val)
-            except Exception:
-                ex.NTA = 0
-    def _mirror_to_schedule(self, dc: "DataController", val: Any):
-        # Nur Textspiegelung für Thema/Beisitzer (NTA wird im Export genutzt, nicht im Schedule-Text)
-        if self.field_name in ("Thema", "Beisitzer", "Pruefer"):
-            for s in dc.schedule:
-                if s.ExamIdx == self.exam_idx:
-                    setattr(s, self.field_name, val)
+
+    def _apply_to_dc(self, dc: "DataController", val: Any):
+        ex = next((e for e in dc.exams if e.idx == self.exam_idx), None)
+        if ex is None:
+            return
+        setattr(ex, self.field_name, val)
+        if self.field_name != "NTA":
+            for item in dc.schedule:
+                if item.ExamIdx == self.exam_idx:
+                    setattr(item, self.field_name, val)
+        if self.field_name == "Beisitzer":
+            dc.count_beisitzer(emit=False)
+            dc.calculate_belastung(emit=False)
+
     def apply(self, dc: "DataController"):
-        ex = next((e for e in dc.exams if e.idx == self.exam_idx), None)
-        if ex:
-            self._set_exam_field(ex, self.after_val)
-            self._mirror_to_schedule(dc, self.after_val)
+        self._apply_to_dc(dc, self.after_val)
+
     def revert(self, dc: "DataController"):
-        ex = next((e for e in dc.exams if e.idx == self.exam_idx), None)
-        if ex:
-            self._set_exam_field(ex, self.before_val)
-            self._mirror_to_schedule(dc, self.before_val)
+        self._apply_to_dc(dc, self.before_val)
+
     def label(self) -> str:
         return f"{self.field_name} geändert"
 
@@ -866,71 +906,86 @@ class EditExamBeisitzerBatchCommand(BaseCommand):
     def label(self) -> str:
         return f"Beisitzer für {len(self.before_values)} Prüfungen geändert"
 
+
+SEARCH_FIELDS = {
+    "schueler": ("Schueler", "Schüler"),
+    "pruefer": ("Pruefer", "Prüfer"),
+    "beisitzer": ("Beisitzer", "Beisitzer"),
+    "thema": ("Thema", "Thema"),
+}
+
+
+def _search_value(exam: Exam, key: str) -> str:
+    attribute, _ = SEARCH_FIELDS[key]
+    return (getattr(exam, attribute) or "").strip()
+
+
 class SearchDialog(QDialog):
-    """
-    Einfache UND-Suche über fünf Felder (case-insensitive Contains):
-    Schüler, Prüfer, Beisitzer, Thema, Fach.
-    OK ist nur aktiv, wenn mindestens ein Feld befüllt ist.
-    """
-    def __init__(self, parent=None):
+    """Teiltexte filtern die Auswahl. Alle ausgewählten Werte müssen exakt passen."""
+    def __init__(self, parent, exams: List[Exam]):
         super().__init__(parent)
         self.setWindowTitle("Suchen")
         self.setModal(True)
         layout = QVBoxLayout(self)
-        # Eingabefelder
-        self.le_schueler = QLineEdit(self); self.le_schueler.setPlaceholderText("Schüler")
-        self.le_pruefer = QLineEdit(self); self.le_pruefer.setPlaceholderText("Prüfer")
-        self.le_beisitzer = QLineEdit(self); self.le_beisitzer.setPlaceholderText("Beisitzer")
-        self.le_thema = QLineEdit(self); self.le_thema.setPlaceholderText("Thema")
-        layout.addWidget(QLabel("Mindestens ein Feld ausfüllen (UND-Suche über alle befüllten Felder):"))
-        layout.addWidget(self.le_schueler)
-        layout.addWidget(self.le_pruefer)
-        layout.addWidget(self.le_beisitzer)
-        layout.addWidget(self.le_thema)
+        layout.addWidget(QLabel("Mindestens einen Eintrag auswählen. Alle Kriterien müssen zutreffen."))
+        self.combos: Dict[str, QComboBox] = {}
+        for key, (_, label) in SEARCH_FIELDS.items():
+            combo = QComboBox(self)
+            # Lange Themen dürfen den Dialog nicht über die Bildschirmbreite ziehen.
+            combo.setSizeAdjustPolicy(QComboBox.AdjustToMinimumContentsLengthWithIcon)
+            if key == "beisitzer":
+                combo.addItem("Kein Beisitzer", "")
+            values = {_search_value(exam, key) for exam in exams}
+            for value in sorted(values - {""}, key=str.casefold):
+                combo.addItem(value, value)
+            combo.setEditable(True)
+            combo.setInsertPolicy(QComboBox.NoInsert)
+            combo.setCurrentIndex(-1)
+            combo.lineEdit().setPlaceholderText(label)
+            combo.lineEdit().setClearButtonEnabled(True)
+            completer = QCompleter(combo.model(), combo)
+            completer.setCaseSensitivity(Qt.CaseInsensitive)
+            completer.setFilterMode(Qt.MatchContains)
+            completer.setCompletionMode(QCompleter.PopupCompletion)
+            combo.setCompleter(completer)
+            self.combos[key] = combo
+            layout.addWidget(combo)
         # Buttons
         btns = QHBoxLayout()
         self.btn_ok = QPushButton("OK", self); self.btn_ok.setEnabled(False)
         self.btn_cancel = QPushButton("Abbrechen", self)
         btns.addStretch(1); btns.addWidget(self.btn_ok); btns.addWidget(self.btn_cancel)
         layout.addLayout(btns)
-        # Logik: OK nur aktiv, wenn mind. eines nicht leer
-        for le in (self.le_schueler, self.le_pruefer, self.le_beisitzer, self.le_thema):
-            le.textChanged.connect(self._update_ok_enabled)
+        for combo in self.combos.values():
+            combo.currentIndexChanged.connect(self._update_ok_enabled)
+            combo.editTextChanged.connect(self._update_ok_enabled)
         self.btn_ok.clicked.connect(self.accept)
         self.btn_cancel.clicked.connect(self.reject)
         self.resize(360, self.sizeHint().height())
 
+    def showEvent(self, event):
+        super().showEvent(event)
+        max_height = min(self.height() * 3, self.screen().availableGeometry().height())
+        for combo in self.combos.values():
+            combo.setMaxVisibleItems(max(1, max_height // (combo.fontMetrics().height() + 8)))
+            combo.view().setMaximumHeight(max_height)
+            combo.completer().popup().setMaximumHeight(max_height)
+
     def _update_ok_enabled(self):
-        fields = [self.le_schueler.text(), self.le_pruefer.text(), self.le_beisitzer.text(),
-                  self.le_thema.text()]
-        self.btn_ok.setEnabled(any((s or "").strip() for s in fields))
+        self.btn_ok.setEnabled(bool(self.criteria()))
 
-    def criteria(self):
-        # Liefert ein Dict nur mit befüllten, getrimmten, lower()-Felder
-        def norm(s): return (s or "").strip()
-        crit = {}
-        if norm(self.le_schueler.text()): crit["schueler"] = norm(self.le_schueler.text())
-        if norm(self.le_pruefer.text()): crit["pruefer"] = norm(self.le_pruefer.text())
-        if norm(self.le_beisitzer.text()): crit["beisitzer"] = norm(self.le_beisitzer.text())
-        if norm(self.le_thema.text()): crit["thema"] = norm(self.le_thema.text())
-        return crit
-
-def exam_matches_criteria_caseins_contains(ex, criteria: dict) -> bool:
-    """
-    UND-Suche: Alle befüllten Kriterien müssen als Teilstring (case-insensitive) passen.
-    Keine Normalisierung, direkte Contains-Suche auf den jeweiligen Strings.
-    Keys: schueler, pruefer, beisitzer, thema, fach
-    """
-    if not criteria:
-        return False
-    def contains(field_val, needle):
-        return needle.lower() in (field_val or "").lower()
-    for key, val in criteria.items():
-        if key == "schueler" and not contains(ex.Schueler, val): return False
-        if key == "pruefer" and not contains(ex.Pruefer, val): return False
-        if key == "beisitzer" and not contains((ex.Beisitzer or ""), val): return False
-        if key == "thema" and not contains(ex.Thema, val): return False
-    return True
+    def criteria(self) -> Dict[str, str]:
+        criteria = {}
+        for key, combo in self.combos.items():
+            text = combo.currentText()
+            if not text:
+                continue
+            index = combo.currentIndex()
+            if index < 0 or text != combo.itemText(index):
+                return {}
+            # „Kein Beisitzer“ ist eine gültige Auswahl mit leerem Datenwert.
+            criteria[key] = combo.currentData()
+        return criteria
 
 # -------------------------
 # Daten-Controller
@@ -970,6 +1025,7 @@ class DataController(QObject):
         self._log_lock = threading.Lock()
         # Permanente Konfliktkarte: ExamIdx -> ("hard"|"soft"|None, [messages])
         self.conflict_map: Dict[int, Tuple[Optional[str], List[str]]] = {}
+        self.conflict_status: Dict[int, str] = {}
         # Temporre Karte fr faire Tagesverteilung: ExamIdx -> True, wenn Blau-Markierung gelten soll
         self.fair_day_map: Dict[int, bool] = {}
         # Undo/Redo-Stapel (max 10 Schritte)
@@ -977,10 +1033,9 @@ class DataController(QObject):
         self.redo_stack: List[BaseCommand] = []
         self.max_undo: int = MAX_UNDO        
         # Temporärer Highlight-Zustand (nur Anzeige, wird bei Drop zurückgesetzt)
-        # highlight_mode in {"pruefer","beisitzer","schueler","fach"} oder None
+        # Einzelwert aus dem Kontextmenü oder mehrere Kriterien aus dem Suchdialog.
         self.highlight_mode: Optional[str] = None
-        # highlight_value: z. B. "Müller", "Schmidt", "Meier" oder bei "Fach" der extrahierte Buchstabenteil in lower-case
-        self.highlight_value: Optional[str] = None
+        self.highlight_value: str | Dict[str, str] | None = None
 
     # Klasse.DataController: Hilfsmethode zum Markieren von Änderungen an Einstellungen
     def mark_dirty_and_emit(self):
@@ -1035,8 +1090,10 @@ class DataController(QObject):
             return (exam.Schueler or "") == value
         if mode == "fach":
             return K.subject_core(exam.Fach) == value
-        if mode == "search":
-            return exam_matches_criteria_caseins_contains(exam, value)
+        if mode == "search" and isinstance(value, dict):
+            return bool(value) and all(
+                _search_value(exam, key) == text for key, text in value.items()
+            )
         return False
 
     def count_beisitzer(self, emit: bool = True):
@@ -1191,6 +1248,7 @@ class DataController(QObject):
             self.school_name = (school_name or "").strip() or None
         self.schedule = []
         self.conflict_map.clear()
+        self.conflict_status.clear()
         self.fair_day_map.clear()
         self.clear_highlight()
         self._rebuild_teacher_index()
@@ -1278,7 +1336,7 @@ class DataController(QObject):
         for idx in moves:
             messages.extend(self.conflict_map.get(idx, (None, []))[1])
             if self.fair_day_map.get(idx):
-                messages.append("Beide Prüfungen liegen spät am Tag")
+                messages.append(FAIR_DAY_WARNING)
         return list(dict.fromkeys(messages))
 
     def check_move_targets(self, states: Dict[int, Dict[str, Any]]):
@@ -1924,6 +1982,7 @@ class DataController(QObject):
         """Aktualisiert beide Farbgrundlagen in einem Durchlauf, auch für den Parkplatz."""
         evaluator = ConflictEvaluator(self.exams, self.schedule, self.settings.constraints)
         conflicts = {}
+        status = {}
         fair = {}
         for item in self.schedule:
             idx = item.ExamIdx
@@ -1932,7 +1991,10 @@ class DataController(QObject):
                 conflicts[idx] = (result.level, result.messages)
             if result.fair:
                 fair[idx] = True
+            if result.level or result.fair:
+                status[idx] = result.status_text
         self.conflict_map = conflicts
+        self.conflict_status = status
         self.fair_day_map = fair
 
     def evaluate_fair_day_distribution(self):
@@ -2219,6 +2281,10 @@ class RightModel(QAbstractTableModel):
 
         if role == HIGHLIGHT_ROLE:
             return self.dc.is_highlighted(self._exams.get(cell))
+        if role == CONFLICT_STATUS_ROLE:
+            return self.dc.conflict_status.get(cell, "")
+        if role == NTA_ROLE:
+            return getattr(self._exams.get(cell), "NTA", None)
         if role == Qt.BackgroundRole:
             if RightModel.current_drag_block is not None:
                 return self._check_move(RightModel.current_drag_block, ExamPosition(w, d, s, room))
@@ -2310,7 +2376,8 @@ class RightDelegate(QStyledItemDelegate):
         block = (RightModel.current_drag_block or {}).get("block", [])
         if cell != RightModel.current_drag_exam_idx and any(entry["ExamIdx"] == cell for entry in block):
             painter.setOpacity(0.10)
-        _draw_exam_block(painter, opt.rect, index.data(Qt.DisplayRole) or "", model.student_name_collisions)
+        _draw_exam_block(painter, opt.rect, index.data(Qt.DisplayRole) or "",
+                         model.student_name_collisions, index.data(NTA_ROLE))
         painter.setOpacity(1.0)
         if s == self.dc.settings.time.n_slots - 1:
             y = opt.rect.bottom()
@@ -2409,7 +2476,7 @@ class ParkingModel(QAbstractTableModel):
         try:
             payload = json.loads(bytes(data.data("application/x-kollo-exam")).decode("utf-8"))
             messages = self.dc.move_exams({idx: None for idx in drag_offsets(payload)})
-            message = "In Parkplatz verschoben"
+            message = "In Ablage verschoben"
             if messages:
                 message += " (Hinweis: " + "; ".join(messages) + ")"
             self.dropped.emit(message)
@@ -2430,6 +2497,10 @@ class ParkingModel(QAbstractTableModel):
             
         if role == HIGHLIGHT_ROLE:
             return self.dc.is_highlighted(self._exams.get(ex_idx))
+        if role == CONFLICT_STATUS_ROLE:
+            return self.dc.conflict_status.get(ex_idx, "")
+        if role == NTA_ROLE:
+            return getattr(self._exams.get(ex_idx), "NTA", None)
         if role == Qt.BackgroundRole:
             return self.dc.item_color(ex_idx)
         if role == Qt.DisplayRole:
@@ -2471,6 +2542,7 @@ class ParkingDelegate(QStyledItemDelegate):
             opt.rect,
             index.data(Qt.DisplayRole) or "",
             getattr(index.model(), "student_name_collisions", frozenset()),
+            index.data(NTA_ROLE),
         )
 
         _draw_exam_frames(painter, opt, index)
@@ -2623,6 +2695,26 @@ class ExportPlanOptionsDialog(QDialog):
 class DragTableView(QTableView):
     """Beendet die Livevorschau auch dann, wenn Qt keinen Drop ans Modell weitergibt."""
 
+    conflictStatusChanged = Signal(str)
+
+    def setModel(self, model):
+        super().setModel(model)
+        # refresh_views ersetzt mit dem Modell auch das Auswahlmodell.
+        selection = self.selectionModel()
+        selection.currentChanged.connect(self._update_conflict_status)
+        selection.selectionChanged.connect(self._update_conflict_status)
+        self._update_conflict_status()
+
+    def focusInEvent(self, event):
+        super().focusInEvent(event)
+        # Beim Wechsel zwischen Plan und Parkplatz kann der Index gleich bleiben.
+        self._update_conflict_status()
+
+    def _update_conflict_status(self):
+        current = self.currentIndex()
+        selected = current.isValid() and self.selectionModel().isSelected(current)
+        self.conflictStatusChanged.emit(current.data(CONFLICT_STATUS_ROLE) if selected else "")
+
     def startDrag(self, supportedActions):
         try:
             super().startDrag(supportedActions)
@@ -2670,11 +2762,19 @@ class MainWindow(QMainWindow):
         self._build_menu()
         sb = QStatusBar()
         self.setStatusBar(sb)
-        self.status_label = QLabel("Bereit")
-        # Linkes Status-Label als normales Widget, damit showMessage weiterhin sichtbar bleibt
-        self.statusBar().addWidget(self.status_label)
-        # Optional: kleinere Mindestbreite fr das linke Label
+        self._normal_status = "Bereit"
+        self._selection_status = ""
+        # Bei mehreren Verstößen umbrechen und ab der vierten Zeile scrollen.
+        self.status_label = QTextEdit()
+        self.status_label.setReadOnly(True)
+        self.status_label.setFocusPolicy(Qt.NoFocus)
+        self.status_label.setFrameShape(QTextEdit.NoFrame)
         self.status_label.setMinimumWidth(120)
+        self.status_label.viewport().setAutoFillBackground(False)
+        self.status_label.document().setDocumentMargin(0)
+        self.status_label.document().documentLayout().documentSizeChanged.connect(self._fit_status_height)
+        self.status_label.setPlainText(self._normal_status)
+        self.statusBar().addWidget(self.status_label, 1)
         # Rechter Bereich: Zuerst Zählungs-Label, dann Dateiname (beide rechtsbndig)
         self.count_label = QLabel("")
         self.count_label.setAlignment(Qt.AlignRight | Qt.AlignVCenter)
@@ -2846,6 +2946,8 @@ class MainWindow(QMainWindow):
         self._init_splitter_sizes()
 
         # Signale
+        self.rightView.conflictStatusChanged.connect(self._show_selection_status)
+        self.parkingView.conflictStatusChanged.connect(self._show_selection_status)
         rm.dropped.connect(self.on_drop_result)
         self.parkingModel.dropped.connect(lambda msg: self.statusBar().showMessage(msg, 3000))
         self.dc.dataChanged.connect(self.refresh_views)
@@ -2994,6 +3096,8 @@ class MainWindow(QMainWindow):
         teachers_menu = settings_menu.addMenu("Lehrkräfte")
         act_teachers_load = QAction("Lehrkräftebelastung", self); act_teachers_load.triggered.connect(self.on_teachers)
         act_workload_params = QAction("Belastungsparameter", self); act_workload_params.triggered.connect(self.on_workload_params)
+        act_teachers_load.setIconVisibleInMenu(True)
+        act_workload_params.setIconVisibleInMenu(True)
         teachers_menu.addActions([act_teachers_load, act_workload_params])
 
         # übrige Einstellungen
@@ -3022,6 +3126,9 @@ class MainWindow(QMainWindow):
             ((self.act_undo, "edit-undo", QStyle.SP_ArrowBack),
              (self.act_redo, "edit-redo", QStyle.SP_ArrowForward),
              (self.act_search, "edit-find", QStyle.SP_FileDialogContentsView)),
+            ((act_teachers_load, "utilities-system-monitor", QStyle.SP_FileDialogInfoView),
+             (act_workload_params, "slider.horizontal.3" if QIcon.hasThemeIcon("slider.horizontal.3") else "preferences-other",
+              QStyle.SP_FileDialogDetailedView)),
             ((act_rooms, "folder", QStyle.SP_DirIcon),
              (act_time, "appointment-new", QStyle.SP_BrowserReload),
              (act_constraints, "preferences-system", QStyle.SP_FileDialogDetailedView)),
@@ -3580,11 +3687,14 @@ class MainWindow(QMainWindow):
         if not self.dc.exams:
             QMessageBox.information(self, "Hinweis", "Bitte zuerst Prüfungen importieren oder die korrekte Importdatei wählen.")
             return
+        self._open_exams_dialog()
+
+    def _open_exams_dialog(self, exam_idx: Optional[int] = None):
         dlg = ExamsDialog(self, self.dc)
+        if exam_idx is not None:
+            QTimer.singleShot(0, dlg, lambda: dlg.focus_exam_row(exam_idx))
         dlg.exec()
-        # Nach Rückkehr aus dem Dialog Konflikte neu bewerten und Views refreshen
-        self.dc.evaluate_conflicts()
-        self.refresh_views()
+        dlg.deleteLater()
 
     def on_rooms(self):
         dlg = RoomsDialog(self, self.dc.settings.rooms)
@@ -3838,7 +3948,7 @@ class MainWindow(QMainWindow):
         self.dc.dataChanged.emit()
         parked_count = sum(not item.Raum for item in self.dc.schedule)
         self.dc.status(f"Zuteilung abgeschlossen: {len(self.dc.schedule) - parked_count} Prüfungen mit Raum, "
-                       f"{parked_count} im Parkplatz. Ergebnisbericht beachten.")
+                       f"{parked_count} in der Ablage. Ergebnisbericht beachten.")
         self.refresh_views()
         # Nach Solverlauf gilt der neue Plan als geändert
         self.dc._dirty = True
@@ -3964,17 +4074,14 @@ class MainWindow(QMainWindow):
         self._run_history_action(self.dc.redo)
 
     def on_search(self):
-        dlg = SearchDialog(self)
-        if dlg.exec() == QDialog.Accepted:
-            crit = dlg.criteria()
-            if not crit:
-                return
-            # Highlight-Modus "search" aktivieren, Wert ist das Kriterien-Dict
+        dlg = SearchDialog(self, self.dc.exams)
+        if dlg.exec() == QDialog.Accepted and (crit := dlg.criteria()):
             self.dc.highlight_mode = "search"
             self.dc.highlight_value = crit
             # Views aktualisieren
             self.refresh_views()
             self.statusBar().showMessage("Suchhervorhebung aktiv", 6000)
+        dlg.deleteLater()
 
     def _update_undo_redo_actions(self):
         can_u = self.dc.can_undo()
@@ -4138,7 +4245,17 @@ class MainWindow(QMainWindow):
         pass
 
     def on_status(self, msg: str):
-        self.status_label.setText(msg)
+        self._normal_status = msg
+        if not self._selection_status:
+            self.status_label.setPlainText(msg)
+
+    def _fit_status_height(self, size):
+        metrics = self.status_label.fontMetrics()
+        self.status_label.setFixedHeight(max(metrics.height(), min(size.toSize().height(), 3 * metrics.lineSpacing())))
+
+    def _show_selection_status(self, text: str):
+        self._selection_status = text
+        self.status_label.setPlainText(text or self._normal_status)
 
     def refresh_views(self):
         self.leftView.setModel(LeftModel(self.dc))
@@ -4290,8 +4407,10 @@ class MainWindow(QMainWindow):
         menu.addAction(act_schueler)
         menu.addAction(act_fach)
         menu.addSeparator(); menu.addAction(act_edit_beis)
+        act_edit_exam = menu.addAction("Prüfung bearbeiten")
 
         if multiple_exams_selected:
+            act_edit_exam.setEnabled(False)
             for action in (act_pruefer, act_pruefer_as_beis, act_beis, act_beis_as_pruefer, act_schueler, act_fach):
                 action.setEnabled(False)
             act_edit_beis.setEnabled(valid_room_day_group)
@@ -4325,6 +4444,9 @@ class MainWindow(QMainWindow):
                 return
         elif chosen == act_edit_beis:
             self.change_beisitzer_for_exams(selected_exam_ids)
+            return
+        elif chosen == act_edit_exam:
+            self._open_exams_dialog(ex.idx)
             return
         else:
             return
@@ -4524,7 +4646,7 @@ class MainWindow(QMainWindow):
         menu.addAction(act_schueler)
         menu.addAction(act_fach)
         menu.addSeparator(); menu.addAction(act_edit_beis)
-
+        act_edit_exam = menu.addAction("Prüfung bearbeiten")
 
         chosen = menu.exec(self.parkingView.viewport().mapToGlobal(pos))
         if not chosen:
@@ -4555,6 +4677,9 @@ class MainWindow(QMainWindow):
                 return
         elif chosen == act_edit_beis:
             self.change_beisitzer_for_exams([ex.idx])
+            return
+        elif chosen == act_edit_exam:
+            self._open_exams_dialog(ex.idx)
             return
         else:
             return
@@ -5059,10 +5184,9 @@ class BeisitzerSelectionDialog(QDialog):
 
 
 class ExamsDialog(QDialog):
-    """
-    Ausschüsse – editierbar: Thema (Spalte 3), Beisitzer (Spalte 5)
-    Versteckte ID-Spalte (Spalte 0) für stabile Synchronisation unabhängig von Sortierung.
-    """
+    """Änderungen bis zum Speichern nach Prüfungs-ID und Feld puffern."""
+    EDITABLE_FIELDS = {2: "NTA", 4: "Thema", 5: "Pruefer", 6: "Beisitzer"}
+
     def __init__(self, parent, dc: DataController):
         super().__init__(parent)
         self.setWindowTitle("Ausschüsse – Prüfungen")
@@ -5072,6 +5196,7 @@ class ExamsDialog(QDialog):
         self.model = QStandardItemModel(0, 7)
         self.model.setHorizontalHeaderLabels(["ID", "Schüler", "NTA (%)", "Fach", "Thema", "Prüfer", "Beisitzer"])
         self.table.setModel(self.model)
+        self.table.setVerticalScrollMode(QAbstractItemView.ScrollPerPixel)
         # Tab übernimmt den Editorinhalt und setzt die Bearbeitung in derselben
         # Spalte eine Zeile tiefer fort (statt horizontal zur nächsten Zelle).
         self.table.setItemDelegate(_ExamsTabDelegate(self.table, self))
@@ -5080,14 +5205,9 @@ class ExamsDialog(QDialog):
         self.table.setSortingEnabled(True)
         # ID-Spalte verstecken
         self.table.setColumnHidden(0, True)
-        self.load()
         self._in_programmatic_change = False
-        # Puffer für "vorher"-Werte (row, col) -> str/int für Undo
-        self._edit_before_cache: Dict[Tuple[int, int], Any] = {}
-        # Vor der Änderung alten Wert puffern (Start der User-Interaktion)
-        self.table.pressed.connect(self._capture_before_value)
-        self.table.clicked.connect(self._capture_before_value)
-        # Live-Validierung bei Änderungen (nur Spalten 5 Beisitzer)
+        self._changes: Dict[Tuple[int, str], Any] = {}
+        self.load()
         self.model.itemChanged.connect(self.on_item_changed)
 
         layout.addWidget(self.table)
@@ -5136,16 +5256,14 @@ class ExamsDialog(QDialog):
         target_h = min(770, int(screen_h * 0.9))
         self.resize(self.minimumWidth(), target_h)
 
-        box = QDialogButtonBox(QDialogButtonBox.Close)
+        box = QDialogButtonBox(QDialogButtonBox.Save | QDialogButtonBox.Cancel)
+        box.button(QDialogButtonBox.Save).setText("Speichern")
+        box.button(QDialogButtonBox.Cancel).setText("Abbrechen")
+        box.accepted.connect(self.on_ok)
+        box.rejected.connect(self.reject)
         layout.addWidget(box)
-        box.rejected.connect(self.reject); box.accepted.connect(self.accept)
 
-        #box = QDialogButtonBox(QDialogButtonBox.Ok | QDialogButtonBox.Cancel)
-        #box.accepted.connect(self.on_ok)
-        #box.rejected.connect(self.reject)
-        #layout.addWidget(box)
-
-    def _continue_exam_edit(self, editor):
+    def _continue_exam_edit(self):
         """Tab-Navigation aus dem Delegate: Wert sichern, dann gleiche Spalte nächste Zeile."""
         current = self.table.currentIndex()
         next_row = current.row() + 1
@@ -5154,37 +5272,20 @@ class ExamsDialog(QDialog):
         target = self.model.index(next_row, current.column())
         if not (self.model.flags(target) & Qt.ItemIsEditable):
             return
-        self._capture_before_value(target)
         self.table.setCurrentIndex(target)
         self.table.edit(target)
 
-
     def focus_exam_row(self, exam_idx: int):
-        """
-        Fokussiert (scrollt zu) die Zeile mit der gegebenen Exam-ID und selektiert sie.
-        Funktioniert unabhängig von aktueller Sortierung, da ID in Spalte 0 steht.
-        """
-        try:
-            # Durchsuche alle Zeilen nach passender ID (Spalte 0 ist versteckt, aber vorhanden)
-            match_row = -1
-            for r in range(self.model.rowCount()):
-                item_id = self.model.item(r, 0)
-                if not item_id:
-                    continue
-                try:
-                    if int(item_id.text()) == int(exam_idx):
-                        match_row = r
-                        break
-                except Exception:
-                    continue
-            if match_row >= 0:
-                # Selektiere eine sichtbare Spalte (z. B. Thema, Spalte 4)
-                idx = self.model.index(match_row, 4)
-                self.table.scrollTo(idx)
-                self.table.setCurrentIndex(idx)
-                self.table.selectRow(match_row)
-        except Exception:
-            pass
+        """Nach dem Layout die Prüfung unabhängig von der Sortierung zentrieren."""
+        for row in range(self.model.rowCount()):
+            if self.model.item(row, 0).text() == str(exam_idx):
+                index = self.model.index(row, 4)
+                self.table.setFocus()
+                self.table.selectionModel().setCurrentIndex(
+                    index, QItemSelectionModel.ClearAndSelect | QItemSelectionModel.Rows
+                )
+                self.table.scrollTo(index, QAbstractItemView.PositionAtCenter)
+                break
 
     def sync_beisitzer_from_dc(self):
         """Spiegelt externe Gruppenänderungen ohne neue Einzel-Undo-Schritte."""
@@ -5219,187 +5320,69 @@ class ExamsDialog(QDialog):
                 QStandardItem(ex.Pruefer),            # 5 Pruefer (editierbar)
                 QStandardItem(ex.Beisitzer),          # 6 Beisitzer (editierbar)
             ]
-            # Editierbarkeit
-            row[2].setEditable(True)   # NTA
-            row[4].setEditable(True)   # Thema
-            row[5].setEditable(True)   # Prfer
-            row[6].setEditable(True)   # Beisitzer
-            # andere: fix
-            row[1].setEditable(False); row[3].setEditable(False)
+            for col, item in enumerate(row):
+                item.setEditable(col in self.EDITABLE_FIELDS)
             self.model.appendRow(row)
         # Nach dem Laden initiale Konfliktfarben anwenden
         self.apply_row_colors()
 
-    def _capture_before_value(self, index: QModelIndex):
-        try:
-            if not index.isValid():
-                return
-            r, c = index.row(), index.column()
-            # Nur editierbare Spalten:
-            if c not in (2, 4, 5, 6):
-                return
-            it = self.model.item(r, c)
-            val = it.text() if it else ""
-            # Für NTA als int vormerken
-            if c == 2:
-                try:
-                    val = int(val) if str(val).strip() != "" else 0
-                except Exception:
-                    val = 0
-            self._edit_before_cache[(r, c)] = val
-        except Exception:
-            pass
-
     def on_ok(self):
-        # Änderungen anhand ID zurückschreiben
-        updates = {}
-        for r in range(self.model.rowCount()):
-            try:
-                exam_idx = int(self.model.item(r, 0).text())
-            except Exception:
+        # Auch den noch offenen Zelleditor vor dem Speichern übernehmen.
+        if self.table.state() == QAbstractItemView.EditingState:
+            self.table.setFocus()
+        exams = {ex.idx: ex for ex in self.dc.exams}
+        changed = False
+        for (exam_idx, field), value in self._changes.items():
+            before = getattr(exams[exam_idx], field)
+            if before == value or (field == "NTA" and before is None and value == 0):
                 continue
-            # Neue Spaltenindizes: 2=NTA, 4=Thema, 6=Beisitzer 5=Pruefer
-            tema_item = self.model.item(r, 4)
-            pruef_item = self.model.item(r, 5)
-            beis_item = self.model.item(r, 6)
-            nta_item = self.model.item(r, 2)
-            thema = tema_item.text() if tema_item else ""
-            pruefer = pruef_item.text() if pruef_item else ""
-            beisitzer = beis_item.text() if beis_item else ""
-            try:
-                nta = int(nta_item.text()) if nta_item and nta_item.text().strip() != "" else 0
-            except Exception:
-                nta = 0
-            nta = max(0, min(200, nta))
-            updates[exam_idx] = (thema, pruefer, beisitzer, nta)
-
-        exam_by_id = {ex.idx: ex for ex in self.dc.exams}
-        for eid, (thema, pruefer, beisitzer, nta) in updates.items():
-            if eid in exam_by_id:
-                exam_by_id[eid].Thema = thema
-                exam_by_id[eid].Pruefer = pruefer
-                exam_by_id[eid].Beisitzer = beisitzer
-                exam_by_id[eid].NTA = nta
-
-        # bestehende schedule spiegeln (Text-Anpassungen, nicht NTA)
-        for s in self.dc.schedule:
-            if s.ExamIdx in exam_by_id:
-                s.Thema = exam_by_id[s.ExamIdx].Thema
-                s.Pruefer = exam_by_id[s.ExamIdx].Pruefer
-                s.Beisitzer = exam_by_id[s.ExamIdx].Beisitzer
-
-        # Nach Speicherung globale Konfliktbewertung und Refresh
-        self.dc.evaluate_conflicts()
-        self.dc.dataChanged.emit()
-        # Daten sind geändert
-        self.dc._dirty = True
+            command = EditExamFieldCommand(exam_idx, field, before, value)
+            command.apply(self.dc)
+            self.dc.push_command(command)
+            changed = True
+        if changed:
+            self.dc.evaluate_conflicts()
+            self.dc.dataChanged.emit()
         self.accept()
 
     def on_item_changed(self, item: QStandardItem):
-        # Nur Beisitzer-Spalte (5) und Thema (3) relevant; Beisitzer löst Validierung aus
-        col = item.column()
-        row = item.row()
-        if col not in (2, 4, 5, 6):
+        field = self.EDITABLE_FIELDS.get(item.column())
+        if self._in_programmatic_change or field is None:
             return
-        # ID holen
-        try:
-            exam_idx = int(self.model.item(row, 0).text())
-        except Exception:
-            return
-        # Änderungen in dc.exams spiegeln (live)
-        if getattr(self, "_in_programmatic_change", False):
-            return        
-        for ex in self.dc.exams:
-            if ex.idx == exam_idx:
-                if col == 4:
-                    ex.Thema = item.text()
-                elif col == 5:
-                    ex.Pruefer = item.text()
-                elif col == 6:
-                    ex.Beisitzer = item.text()
-                elif col == 2:
-                    try:
-                        val = int(item.text()) if item.text().strip() != "" else 0
-                    except Exception:
-                        val = 0
-                    val = max(0, min(200, val))
-                    ex.NTA = val
-                    if item.text() != str(val):
-                        item.setText(str(val))
-                break
-        
-        # Undo/Redo: Edit als Command erfassen (mit vor-Änderungswert aus Cache)
-        try:
-            field = None
-            if col == 4:
-                field = "Thema"
-                after_val = item.text()
-            elif col == 5:
-                field = "Pruefer"
-                after_val = item.text()
-            elif col == 6:
-                field = "Beisitzer"
-                after_val = item.text()
-            elif col == 2:
-                field = "NTA"
-                try:
-                    after_val = int(item.text()) if item.text().strip() != "" else 0
-                except Exception:
-                    after_val = 0
-            if field is not None:
-                before_val = self._edit_before_cache.get((row, col), "" if field != "NTA" else 0)
-                # Command pushen
-                self.dc.push_command(EditExamFieldCommand(exam_idx, field, before_val, after_val))
-                # Nach Push: lokalen Cache fr diese Zelle lschen (optional)
-                self._edit_before_cache.pop((row, col), None)
-        except Exception:
-            pass
+        exam_idx = int(self.model.item(item.row(), 0).text())
+        value = item.text()
+        if field == "NTA":
+            try:
+                value = max(0, min(200, int(value)))
+            except ValueError:
+                value = 0
+            if item.text() != str(value):
+                item.setText(str(value))
+                return  # itemChanged übernimmt den korrigierten Wert.
 
-        # schedule-Spiegel (Text) aktualisieren
-        for s in self.dc.schedule:
-            if s.ExamIdx == exam_idx:
-                if col == 4:
-                    s.Thema = item.text()
-                elif col == 5:
-                    s.Pruefer = item.text()
-                elif col == 6:
-                    s.Beisitzer = item.text()
-        # Live-Konfliktbewertung (Beisitzer leer -> keine Prüfung/keine Färbung extra)
-        self.dc.evaluate_conflicts()
-        # K2 (Beisitzer-Zählung) aktualisieren, wenn der Beisitzer geändert wurde
-        try:
-            if col == 6:
-                self.dc.count_beisitzer()
-                # Nach K2-Update auch Belastung neu berechnen
-                self.dc.calculate_belastung()
-        except Exception:
-            pass
-        # Tabellenfärbung im Dialog und im Plan aktualisieren
-        self.apply_row_colors()
-        self.dc.dataChanged.emit()
-        # Daten sind geändert
-        self.dc._dirty = True
-        # Undo/Redo Buttons-Status aktualisieren
-        wnd = self.parent() if isinstance(self.parent(), QMainWindow) else None
-        try:
-            # Finde MainWindow, um Aktionen zu aktualisieren
-            mw = self.parent()
-            while mw and not isinstance(mw, QMainWindow):
-                mw = mw.parent()
-            if mw and hasattr(mw, "_update_undo_redo_actions"):
-                mw._update_undo_redo_actions()
-        except Exception:
-            pass
+        # Pro Feld zählt die letzte Eingabe, auch für die Reihenfolge von Undo.
+        key = (exam_idx, field)
+        self._changes.pop(key, None)
+        self._changes[key] = value
+        if field != "NTA":
+            self.apply_row_colors()
 
     def apply_row_colors(self):
-        """Die Hintergrundfarbe darf keinen neuen Bearbeitungs- oder Undo-Schritt auslösen."""
-        previous = getattr(self, "_in_programmatic_change", False)
+        """Konflikte mit den Eingaben des Dialogs prüfen, ohne den Plan zu ändern."""
+        drafts = {ex.idx: replace(ex) for ex in self.dc.exams}
+        for (exam_idx, field), value in self._changes.items():
+            setattr(drafts[exam_idx], field, value)
+        evaluator = ConflictEvaluator(list(drafts.values()), self.dc.schedule, self.dc.settings.constraints)
+        previous = self._in_programmatic_change
         self._in_programmatic_change = True
         try:
             for row in range(self.model.rowCount()):
                 exam_idx = int(self.model.item(row, 0).text())
                 be_item = self.model.item(row, 6)
-                color = self.dc.item_color(exam_idx, COLOR_ALLOWED) if be_item.text().strip() else COLOR_NORMAL
+                color = COLOR_NORMAL
+                if be_item.text().strip():
+                    result = evaluator.evaluate(exam_idx)
+                    color = conflict_color(result.level, result.messages, result.fair, COLOR_ALLOWED)
                 be_item.setBackground(color)
         finally:
             self._in_programmatic_change = previous
@@ -5418,13 +5401,15 @@ class _ExamsTabDelegate(QStyledItemDelegate):
         self._dialog = dialog
 
     def eventFilter(self, editor, event):
+        if event.type() == QEvent.KeyPress and event.key() == Qt.Key_Escape:
+            self.closeEditor.emit(editor, QAbstractItemDelegate.RevertModelCache)
+            self._dialog.reject()
+            return True
         if (event.type() == QEvent.KeyPress and event.key() == Qt.Key_Tab
                 and not (event.modifiers() & (Qt.ControlModifier | Qt.AltModifier))):
-            # Qt committed das Model und löst damit itemChanged, Validierung
-            # und Undo wie bei einem regulären Ende der Bearbeitung aus.
             self.commitData.emit(editor)
             self.closeEditor.emit(editor, QAbstractItemDelegate.NoHint)
-            QTimer.singleShot(0, lambda: self._dialog._continue_exam_edit(editor))
+            QTimer.singleShot(0, self._dialog, self._dialog._continue_exam_edit)
             return True
         return super().eventFilter(editor, event)
 

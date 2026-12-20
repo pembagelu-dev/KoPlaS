@@ -57,7 +57,7 @@ python -m pip install PySide6 pandas ortools python-docx openpyxl
 
 | Datei | Aufgabe |
 | --- | --- |
-| `KoPlaS.py` (1.2.11 Build 83) | Grafische Desktop-Anwendung, Datenverwaltung, interaktive Planung und Exportsteuerung |
+| `KoPlaS.py` (1.2.11 Build 88) | Grafische Desktop-Anwendung, Datenverwaltung, interaktive Planung und Exportsteuerung |
 | `kolloPlaner.py` (0.2 Build 29) | Solver-Logik für die Zeit- und Raumplanung mit CP-SAT und MIP |
 | `import_asv.py` (0.1 Build 6) | Einlesen und Umformen von ASV-CSV-Daten für den Import in den Planungsablauf |
 | `export.py` (0.1 Build 14) | Erzeugung der Word-Pläne und Excel-Tabellen |
@@ -72,10 +72,14 @@ python -m pip install PySide6 pandas ortools python-docx openpyxl
 
 ## Version und Änderungshistorie
 
-**Aktuelle Version 1.2.11 (Build 83) · Solver 0.2 (Build 29)**
+**Aktuelle Version 1.2.11 (Build 88) · Solver 0.2 (Build 29)**
 
 ### Version 1.2.11
 
+- „Suchen“ filtert die Listen für Schüler, Prüfer, Beisitzer und Thema beim Tippen. Treffer erfüllen alle ausgewählten Kriterien exakt, auch „Kein Beisitzer“.
+- Plan und Parkplatz zeigen den NTA-Prozentsatz unten rechts in der Prüfungskachel.
+- „Prüfung bearbeiten“ im Kontextmenü von Plan und Parkplatz markiert die Prüfungszeile im Dialog. „Speichern“ übernimmt die Änderungen in den Plan, „Abbrechen“ verwirft sie. Undo und Redo gelten pro Feld.
+- Die Statuszeile zeigt im Plan und im Parkplatz alle Regelverletzungen der fokussierten Prüfung.
 - Vorschau und Plan prüfen dieselben Regeln. Beim Ziehen eines Blocks gilt die höchste Warnstufe (Rot vor Orange vor Gelb vor Blau).
 - Unvollständige Kopplungen sind auch im Parkplatz rot. Vollständig geparkte Blöcke bleiben weiß. Violette Rahmen markieren Treffer.
 - Die Livevorschau für Raster und Parkplatz endet auch bei Abbruch oder Ablage am Ausgangsort.
