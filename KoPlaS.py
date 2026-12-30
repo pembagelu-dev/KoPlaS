@@ -1,4 +1,4 @@
-Version = "1.2.11 (Build 88)"
+Version = "1.2.11 (Build 91)"
 
 import sys
 import os
@@ -14,7 +14,7 @@ from datetime import datetime, timedelta
 
 from PySide6.QtCore import (
     Qt, QAbstractTableModel, QModelIndex, QSize, QRectF, Signal, QObject, QMimeData, QByteArray,
-    QThread, QEvent, QTimer, QItemSelectionModel, Slot
+    QThread, QEvent, QTimer, QItemSelectionModel, QSignalBlocker, Slot
 )
 from PySide6.QtGui import (
     QKeySequence, QAction, QFont, QFontMetricsF, QColor, QPainter, QPen, QStandardItemModel, QStandardItem, QGuiApplication, QCursor, QIcon
@@ -52,6 +52,11 @@ FAIR_DAY_WARNING = "Beide Prüfungen liegen spät am Tag"
 
 def has_subject_quota_warning(reasons):
     return any(reason.startswith(SUBJECT_QUOTA_WARNING) for reason in reasons)
+
+
+def examiner_is_assessor(examiner: str, assessor: str) -> bool:
+    code = (examiner or "").strip()
+    return bool(code) and code == (assessor or "").strip()
 
 
 def starts_outside_preferred_slot(slot, exam, previous_subject, constraints, daily_counts):
@@ -353,6 +358,8 @@ class ConstraintsSettings:
     hard_max_days_per_teacher_enabled: bool = False
     hard_max_days_per_teacher_K: Optional[int] = None
     max_days_by_teacher: Dict[str, int] = field(default_factory=dict)
+    limit_room_block_length: bool = True
+    hard_no_teacher_gaps: bool = True
     # Soft
     soft_desired_gap_days_same_student: Optional[int] = None
     soft_minimize_rooms_used: bool = False
@@ -372,6 +379,8 @@ class ConstraintsSettings:
     # Faire Tagesverteilung: beide Prfungen eines Schlers liegen spter am Tag
     fair_day_distribution_enabled: bool = False
     fair_day_distribution_slotsum: int = 4  # Schwelle (strict >), Range 4..6 per UI
+    # Eingaben im Dialog, die aktuell keine Planungsregel bilden.
+    inactive_values: Dict[str, int | str] = field(default_factory=dict)
 
 @dataclass
 class AppSettings:
@@ -451,6 +460,9 @@ class ConflictEvaluator:
         self.by_student = defaultdict(list)
         for ex in exams:
             self.by_student[ex.Schueler].append(ex.idx)
+            if constraints.hard_no_teacher_gaps and not constraints.ignore_empty_beisitzer and not ex.Beisitzer:
+                # Wie im Zeitmodell teilen sich leere Beisitzer dann eine Slotressource.
+                self.staff[ex.idx].add("")
             for person in self.staff[ex.idx]:
                 self.by_person[person].append(ex.idx)
 
@@ -486,6 +498,22 @@ class ConflictEvaluator:
             return "Kopplungsblock verletzt (nicht konsekutive Slots im selben Raum)"
         return None
 
+    @staticmethod
+    def _gap_message(person: str, positions: List[ExamPosition], *, vacated_slot: Optional[int] = None) -> Optional[str]:
+        slots = {p.slot for p in positions}
+        if len(slots) < 2:
+            return None
+        first, last = min(slots), max(slots)
+        if last - first + 1 == len(slots):
+            return None
+        missing = [s for s in range(first + 1, last) if s not in slots]
+        if vacated_slot is not None and vacated_slot not in missing:
+            return None
+        numbers = ", ".join(str(s + 1) for s in missing)
+        label = ("Lücke zwischen Lehrkrafteinsätzen in Slot" if len(missing) == 1
+                 else "Lücken zwischen Lehrkrafteinsätzen in den Slots")
+        return f"{person or 'Leerer Beisitzer'}: {label} {numbers}"
+
     def evaluate(self, idx: int, moves: Optional[Dict[int, ExamPosition]] = None) -> ExamConflicts:
         """Bewertet eine Prüfung im tatsächlichen oder vollständig verschobenen Plan."""
         moves = moves or {}
@@ -494,6 +522,12 @@ class ConflictEvaluator:
             return moves.get(exam_id, self.positions.get(exam_id))
 
         result = ExamConflicts()
+        ex = self.exams.get(idx)
+        if ex is None:
+            return result
+        if examiner_is_assessor(ex.Pruefer, ex.Beisitzer):
+            result.hard.append(f"Prüfer und Beisitzer sind identisch ({ex.Pruefer.strip()})")
+
         chunk = self.chunk_by_id.get(idx)
         if chunk:
             error = self._group_error([position(member) for member in chunk])
@@ -502,10 +536,9 @@ class ConflictEvaluator:
 
         pos = position(idx)
         if pos is None:
-            return result  # Im Parkplatz gilt nur die Kopplungsregel.
+            return result  # Besetzung und Kopplung gelten auch auf dem Parkplatz.
 
         c = self.c
-        ex = self.exams[idx]
         w, d, s, room = pos
         token = f"{DAYS[d]}{w}"
         if c.hard_no_exam_days_enabled and token in (c.no_exam_days or []):
@@ -518,9 +551,20 @@ class ConflictEvaluator:
                 result.hard.append(f"Beisitzer abwesend ({token})")
 
         daily_counts = {}
+        origin = self.positions.get(idx) if idx in moves else None
         for person in sorted(self.staff[idx]):
             assignments = [p for i in self.by_person[person] if (p := position(i)) is not None]
             today = [p for p in assignments if (p.week, p.day) == (w, d)]
+            if c.hard_no_teacher_gaps:
+                if message := self._gap_message(person, today):
+                    result.hard.append(message)
+                # Beim Tageswechsel nur neu entstandene Lücken am Ausgangstag melden.
+                if origin and (origin.week, origin.day) != (w, d):
+                    remaining = [p for p in assignments if (p.week, p.day) == (origin.week, origin.day)]
+                    if message := self._gap_message(person, remaining, vacated_slot=origin.slot):
+                        result.hard.append(f"{message} ({DAYS[origin.day]}{origin.week})")
+            if not person:
+                continue
             if any(p.room != room for p in today):
                 result.hard.append(f"Raumwechsel am selben Tag ({person})")
             if c.hard_max_days_per_teacher_enabled and c.hard_max_days_per_teacher_K is not None:
@@ -531,7 +575,7 @@ class ConflictEvaluator:
             daily_counts[person] = len(today)
             limit = c.max_per_day_by_teacher.get(person, c.default_max_per_day)
             if len(today) > limit:
-                result.soft.append(f"{person}: maximale Prüfungen pro Tag überschritten (>{limit})")
+                result.hard.append(f"{person}: maximale Prüfungen pro Tag überschritten (>{limit})")
 
         # Die alten Plätze der verschobenen Prüfungen zählen nicht mehr mit.
         subject = self.subject[idx]
@@ -1426,6 +1470,10 @@ class DataController(QObject):
     def to_dict(self) -> Dict[str, Any]:
         exams_list = [asdict(x) for x in self.exams]
         settings_obj = asdict(self.settings)
+        # Ältere Versionen verwerfen bei unbekannten Feldern in constraints alle Regeln.
+        inactive = settings_obj["constraints"].pop("inactive_values")
+        if inactive:
+            settings_obj["inactive_constraint_values"] = inactive
         sched_list = [asdict(x) for x in self.schedule]
         # "Uhrzeit" existiert im ScheduleItem nicht mehr – falls Altobjekte asdict enthalten, defensiv entfernen
         for r in sched_list:
@@ -1478,6 +1526,9 @@ class DataController(QObject):
             cs = ConstraintsSettings(**c)
         except Exception:
             cs = ConstraintsSettings()
+        inactive = s.get("inactive_constraint_values")
+        if isinstance(inactive, dict):
+            cs.inactive_values = inactive.copy()
         settings = AppSettings(
             rooms=s.get("rooms", [""]),
             prepare_room=prepare_room_val,
@@ -1885,7 +1936,7 @@ class DataController(QObject):
         for x in self.exams:
             k_exams.append(K.Exam(
                 idx=x.idx, schueler=x.Schueler, fach=x.Fach,
-                thema=x.Thema, pruefer=x.Pruefer, beisitzer=x.Beisitzer
+                thema=x.Thema, pruefer=(x.Pruefer or "").strip(), beisitzer=(x.Beisitzer or "").strip()
             ))
 
         rooms = list(self.settings.rooms or [""])
@@ -1914,6 +1965,8 @@ class DataController(QObject):
             subject_quotas=c.subject_quotas.copy(),
             max_per_day_by_teacher=c.max_per_day_by_teacher.copy(),
             default_max_per_day=c.default_max_per_day,
+            limit_room_block_length=c.limit_room_block_length,
+            hard_no_teacher_gaps=c.hard_no_teacher_gaps,
             soft_prefer_second_slot_start=c.soft_prefer_second_slot_start,
             weight_prefer_second_slot=c.weight_prefer_second_slot * c.SECOND_SLOT_WEIGHT,
             ignore_empty_beisitzer=bool(getattr(c, "ignore_empty_beisitzer", True)),
@@ -4362,6 +4415,21 @@ class MainWindow(QMainWindow):
         if after_value is None or all(value == after_value for value in before_values.values()):
             return
 
+        if len(before_values) > 1:
+            affected = []
+            for exam_idx in before_values:
+                exam = exams_by_id[exam_idx]
+                if examiner_is_assessor(exam.Pruefer, after_value):
+                    affected.append(f"• {exam.Schueler} ({exam.Fach})")
+            if affected:
+                QMessageBox.warning(
+                    self, "Beisitzer ändern",
+                    f"{after_value} ist bei folgenden Prüfungen bereits Prüfer.\n"
+                    + "\n".join(affected)
+                    + "\n\nKeine der ausgewählten Prüfungen wurde geändert."
+                )
+                return
+
         command = EditExamBeisitzerBatchCommand(before_values, after_value)
         command.apply(self.dc)
         self.dc.push_command(command)
@@ -4885,7 +4953,6 @@ class ConstraintsDialog(QDialog):
     def __init__(self, parent, c: ConstraintsSettings, n_slots: int, *, on_analyze=None):
         super().__init__(parent)
         self.setWindowTitle("Bedingungen")
-        self.c = c
         self.settings = c
         self._on_analyze = on_analyze
         layout = QVBoxLayout(self)
@@ -4909,16 +4976,31 @@ class ConstraintsDialog(QDialog):
         self.cb_no_exam = QCheckBox(); self.cb_no_exam.setChecked(c.hard_no_exam_days_enabled)
         self.edit_no_exam = QLineEdit(", ".join(c.no_exam_days or [])); self.edit_no_exam.setEnabled(self.cb_no_exam.isChecked())
         self.cb_max_days = QCheckBox(); self.cb_max_days.setChecked(c.hard_max_days_per_teacher_enabled)
-        self.spin_max_days = QSpinBox(); self.spin_max_days.setRange(1, 10); self.spin_max_days.setEnabled(self.cb_max_days.isChecked())
-        if c.hard_max_days_per_teacher_K is not None:
-            self.spin_max_days.setValue(c.hard_max_days_per_teacher_K)
-        self.spin_max_days.setRange(0, self._available_exam_days())
+        self.spin_max_days = QSpinBox()
+        max_days = c.hard_max_days_per_teacher_K
+        self._requested_max_days = 1 if max_days is None else max_days
+        saved_days = c.inactive_values.get("hard_max_days_per_teacher_K")
+        if isinstance(saved_days, int) and 0 <= saved_days <= len(WEEKS) * len(DAYS):
+            self._requested_max_days = saved_days
         self.edit_max_days = self._limit_editor(c.max_days_by_teacher)
         self.edit_max_per_day = self._limit_editor(c.max_per_day_by_teacher)
         self.max_slots = max(0, int(n_slots or 0))
         self.spin_max_per_day = QSpinBox()
         self.spin_max_per_day.setRange(0, self.max_slots)
         self.spin_max_per_day.setValue(c.default_max_per_day)
+        self.cb_limit_room_block_length = QCheckBox()
+        self.cb_limit_room_block_length.setChecked(c.limit_room_block_length)
+        self.cb_limit_room_block_length.setToolTip(
+            "Die Nachoptimierung begrenzt zusammenhängende Prüfungen pro Raum und Tag auf das "
+            "niedrigste Tageslimit der beteiligten Prüfer. Das erleichtert den gegenseitigen Beisitz "
+            "und gilt auch bei vollständig besetzten Ausschüssen. Persönliche Tageslimits gelten immer."
+        )
+        self.cb_no_teacher_gaps = QCheckBox()
+        self.cb_no_teacher_gaps.setChecked(c.hard_no_teacher_gaps)
+        self.cb_no_teacher_gaps.setToolTip(
+            "Sämtliche Einsätze einer Lehrkraft als Prüfer und Beisitzer müssen innerhalb eines "
+            "Prüfungstages in unmittelbar aufeinanderfolgenden Slots liegen."
+        )
 
         # Weiche Regeln
         self.cb_soft_gap = QCheckBox(); self.cb_soft_gap.setChecked(c.soft_desired_gap_days_same_student is not None)
@@ -4939,14 +5021,31 @@ class ConstraintsDialog(QDialog):
         self.spin_second = QSpinBox(); self.spin_second.setRange(0, 100000); self.spin_second.setValue(c.SECOND_SLOT_WEIGHT)
         self.spin_balance = QSpinBox(); self.spin_balance.setRange(0, 100000); self.spin_balance.setValue(c.DAY_WEIGHT_BALANCE)
 
+        # Text auch bei unvollständiger Eingabe behalten. Erst aktive Regeln werden ausgewertet.
+        self._optional_fields = (
+            ("grouping_block_size", self.cb_group, self.spin_group, "value", 2),
+            ("unavailability", self.cb_unav, self.edit_unav, "plainText", ""),
+            ("hard_min_gap_days_same_student", self.cb_min_gap, self.spin_min_gap, "value", 0),
+            ("no_exam_days", self.cb_no_exam, self.edit_no_exam, "text", ""),
+            ("max_days_by_teacher", self.cb_max_days, self.edit_max_days, "plainText", ""),
+            ("soft_desired_gap_days_same_student", self.cb_soft_gap, self.spin_soft_gap, "value", 0),
+        )
+        for key, checkbox, editor, prop, default in self._optional_fields:
+            value = c.inactive_values.get(key)
+            if not checkbox.isChecked() and type(value) is type(default):
+                editor.setProperty(prop, value)
+
         self.cb_group.toggled.connect(self.spin_group.setEnabled)
         self.cb_unav.toggled.connect(self.edit_unav.setEnabled)
         self.cb_min_gap.toggled.connect(self.spin_min_gap.setEnabled)
         self.cb_no_exam.toggled.connect(lambda on: self.edit_no_exam.setEnabled(on))
         self.cb_max_days.toggled.connect(self.spin_max_days.setEnabled)
         self.cb_max_days.toggled.connect(self.edit_max_days.setEnabled)
+        self.cb_max_days.toggled.connect(self._update_teacher_day_ranges)
+        self.spin_max_days.valueChanged.connect(self._remember_max_days)
         self.edit_no_exam.textChanged.connect(self._update_teacher_day_ranges)
         self.cb_no_exam.toggled.connect(self._update_teacher_day_ranges)
+        self._update_teacher_day_ranges()
         self.spin_max_days.setEnabled(self.cb_max_days.isChecked())
         self.edit_max_days.setEnabled(self.cb_max_days.isChecked())
         self.cb_pref_second.toggled.connect(self.spin_pref_weight.setEnabled)
@@ -4968,6 +5067,8 @@ class ConstraintsDialog(QDialog):
         form.addRow("Individuelle Prüfungstage (Kürzel: Zahl)", self.edit_max_days)
         form.addRow("Max. Prüfungen/Tag pro Lehrkraft", self.spin_max_per_day)
         form.addRow("Individuelle Prüfungen/Tag (Kürzel: Zahl)", self.edit_max_per_day)
+        form.addRow("Raumblocklänge auf Tageslimit begrenzen", self.cb_limit_room_block_length)
+        form.addRow("Keine Lücken zwischen Lehrkrafteinsätzen", self.cb_no_teacher_gaps)
 
         form.addRow(QLabel("<br><b>Weiche Regeln</b>"))
         hl4 = QHBoxLayout(); hl4.addWidget(self.cb_soft_gap); hl4.addWidget(QLabel("gewünschter Abstand in Tagen:")); hl4.addWidget(self.spin_soft_gap)
@@ -5071,7 +5172,6 @@ class ConstraintsDialog(QDialog):
         c.no_exam_days = [t.strip() for t in self.edit_no_exam.text().split(",") if t.strip()] if c.hard_no_exam_days_enabled else []
         c.hard_max_days_per_teacher_enabled = self.cb_max_days.isChecked()
         c.hard_max_days_per_teacher_K = int(self.spin_max_days.value()) if c.hard_max_days_per_teacher_enabled else None
-        c.max_days_by_teacher = self.c.max_days_by_teacher.copy()
         if c.hard_max_days_per_teacher_enabled:
             c.max_days_by_teacher = self._parse_limits(
                 self.edit_max_days, "Individuelle Prüfungstage", self._available_exam_days()
@@ -5084,6 +5184,8 @@ class ConstraintsDialog(QDialog):
             self.edit_max_per_day, "Individuelle Prüfungen/Tag", self.max_slots
         )
         c.default_max_per_day = int(self.spin_max_per_day.value())
+        c.limit_room_block_length = self.cb_limit_room_block_length.isChecked()
+        c.hard_no_teacher_gaps = self.cb_no_teacher_gaps.isChecked()
         c.soft_prefer_second_slot_start = self.cb_pref_second.isChecked()
         c.weight_prefer_second_slot = int(self.spin_pref_weight.value())
 
@@ -5094,6 +5196,15 @@ class ConstraintsDialog(QDialog):
         c.ignore_empty_beisitzer = bool(self.cb_ignore_empty_beisitzer.isChecked())
         c.fair_day_distribution_enabled = bool(self.cb_fair.isChecked())
         c.fair_day_distribution_slotsum = int(self.spin_fair.value())
+
+        for key, checkbox, editor, prop, default in self._optional_fields:
+            if not checkbox.isChecked():
+                value = editor.property(prop)
+                if value != default:
+                    c.inactive_values[key] = value
+        max_days = c.hard_max_days_per_teacher_K
+        if self._requested_max_days != (1 if max_days is None else max_days):
+            c.inactive_values["hard_max_days_per_teacher_K"] = self._requested_max_days
 
         return c
 
@@ -5107,8 +5218,15 @@ class ConstraintsDialog(QDialog):
                 excluded.add((int(token[2:]), token[:2]))
         return max(0, len(WEEKS) * len(DAYS) - len(excluded))
 
+    def _remember_max_days(self, value: int):
+        self._requested_max_days = value
+
     def _update_teacher_day_ranges(self, *_):
-        self.spin_max_days.setRange(0, self._available_exam_days())
+        # Eine vorübergehende Begrenzung durch Sperrtage ist keine neue Nutzereingabe.
+        maximum = self._available_exam_days() if self.cb_max_days.isChecked() else len(WEEKS) * len(DAYS)
+        with QSignalBlocker(self.spin_max_days):
+            self.spin_max_days.setRange(0, maximum)
+            self.spin_max_days.setValue(min(self._requested_max_days, maximum))
 
 class BeisitzerSelectionDialog(QDialog):
     """Dialog zur Auswahl eines Beisitzers für eine oder mehrere Prüfungen."""

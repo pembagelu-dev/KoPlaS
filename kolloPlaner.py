@@ -1,4 +1,4 @@
-Version = "0.2 (Build 29)"
+Version = "0.2 (Build 32)"
 
 import sys
 import pandas as pd
@@ -86,6 +86,8 @@ class ConstraintsConfig:
     weight_prefer_second_slot: int
     ignore_empty_beisitzer: bool
     subject_quotas: Dict[str, int] = field(default_factory=dict)
+    limit_room_block_length: bool = True
+    hard_no_teacher_gaps: bool = True
 
 # --- Verbose / Diagnose ---
 VERBOSE = True
@@ -426,6 +428,7 @@ class ColloquiumScheduler:
         return model
 
     def add_hard_constraints(self):
+        enforce_no_gaps = self.config.hard_no_teacher_gaps and not self._diagnostic_allow_gaps
         vprint("Harte Regeln werden angewendet ")
         vprint("Einstellungen:",
                f"pro Schüler/Woche nur 1 Prüfung: {self.config.hard_student_one_per_week},",
@@ -435,7 +438,8 @@ class ColloquiumScheduler:
                f"Tage ohne Prüfungen: {self.config.hard_no_exam_days_enabled},",
                f"Max. Tage/Lehrer: {self.config.hard_max_days_per_teacher_enabled} (K={self.config.hard_max_days_per_teacher_K}; "
                f"Ausnahmen={self.config.max_days_by_teacher}),",
-               f"Max/Tag je Lehrkraft: {self.config.default_max_per_day} (Ausnahmen={self.config.max_per_day_by_teacher})")
+               f"Max/Tag je Lehrkraft: {self.config.default_max_per_day} (Ausnahmen={self.config.max_per_day_by_teacher}),",
+               f"Keine Lücken zwischen Lehrkrafteinsätzen: {enforce_no_gaps}")
 
         # 1) Schüler pro Woche genau eine Prüfung (hart & exakt, unverändert)
         if self.config.hard_student_one_per_week:
@@ -453,7 +457,7 @@ class ColloquiumScheduler:
                     if vars_week:
                         self.model.Add(sum(vars_week) == 1)
 
-        # 2) Kopplung (2/3) aufeinanderfolgend im selben Tag (unverändert)
+        # 2) Alphabetisch gebildete Blöcke, freie Reihenfolge in aufeinanderfolgenden Slots desselben Tages
         if self.config.hard_grouping_enabled and self.config.grouping_block_size in (2, 3, 4, 5):
             block_size = self.config.grouping_block_size
             groups = group_exams_for_blocking(self.exams)
@@ -479,12 +483,8 @@ class ColloquiumScheduler:
                         self.model.Add(sum(zvars) == 1)
                         for z, (w, d), s0, day_slots in zinfo:
                             self._check_analysis_deadline()
-                            for j, e in enumerate(chunk):
-                                gslot = day_slots[s0 + j]
-                                self.model.Add(self.x[(e.idx, gslot)] == 1).OnlyEnforceIf(z)
-                                for g2 in range(len(self.all_slots)):
-                                    if g2 != gslot:
-                                        self.model.Add(self.x[(e.idx, g2)] == 0).OnlyEnforceIf(z)
+                            for gslot in day_slots[s0:s0 + len(chunk)]:
+                                self.model.Add(sum(self.x[(e.idx, gslot)] for e in chunk) == 1).OnlyEnforceIf(z)
 
         # 3) Abwesenheiten Prüfer/Beisitzer (hart)
         if self.config.hard_unavailability:
@@ -586,13 +586,13 @@ class ColloquiumScheduler:
             for (w, d), day_slots in self.day_to_gslots.items():
                 self.model.Add(sum(self.x[(e.idx, g)] for e in exs for g in day_slots) <= max_per_day)
 
-        # Belegte Slots einmalig für die harte Lückenregel vorbereiten.
+        # Die Belegung wird auch für Startwünsche und Nachoptimierung benötigt.
         self._build_teacher_day_struct()
 
-        # 8) Keine Lücken pro Prüfer/Tag (hart) – effizient via gemeinsamen b-Vektoren
+        # 8) Keine Lücken pro Lehrkraft und Tag (beide Rollen gemeinsam)
         for teacher, _ in exams_by_teacher.items():
             self._check_analysis_deadline()
-            if self._diagnostic_allow_gaps:
+            if not enforce_no_gaps:
                 continue
             for (w, d), day_slots in self.day_to_gslots.items():
                 key = (teacher, w, d)
@@ -942,8 +942,8 @@ class ColloquiumScheduler:
             variants.append((f"Prüfungstag {DAYS[day[1]]}{day[0]} freigeben", c, self.no_exam_days - {day}, False))
         if c.hard_unavailability and self.unavailability:
             variants.append(("Abwesenheiten vollständig deaktivieren (nur Diagnose)", replace(c, hard_unavailability=False), self.no_exam_days, False))
-        # Vorrangig erkennen, ob die nicht einstellbare Lückenregel beteiligt ist.
-        variants.insert(0, ("Lücken zwischen Personeneinsätzen erlauben (nur Diagnose, derzeit kein GUI-Schalter)", c, self.no_exam_days, True))
+        if c.hard_no_teacher_gaps:
+            variants.insert(0, ("Regel „Keine Lücken zwischen Lehrkrafteinsätzen“ deaktivieren", c, self.no_exam_days, True))
         variants = [(*variant, self.params) for variant in variants]
         extra_room = "Zusätzlicher Diagnoseraum"
         while extra_room in self.params.rooms:
@@ -1122,10 +1122,10 @@ class ColloquiumScheduler:
 
     def _probe_analysis_changes(self, preferred, deadline, progress=None):
         variants = [variant for variant in self._change_variants()
-                    if not variant[3] and variant[1].hard_unavailability == self.config.hard_unavailability]
+                    if variant[1].hard_unavailability == self.config.hard_unavailability]
         variants.sort(key=lambda variant: variant[4] is self.params)
         attempted = 0
-        for label, config, blocked, _, params in preferred + variants:
+        for label, config, blocked, allow_gaps, params in preferred + variants:
             now = time.monotonic()
             if deadline - now < 1 or attempted >= 5:
                 break
@@ -1148,6 +1148,7 @@ class ColloquiumScheduler:
             try:
                 trial = ColloquiumScheduler(self.exams, params, config, self.unavailability, blocked,
                                             analysis_deadline=trial_deadline)
+                trial._diagnostic_allow_gaps = allow_gaps
                 if trial._ungrouped_findings():
                     continue
                 trial.add_basic_constraints()
@@ -1389,8 +1390,10 @@ class ColloquiumScheduler:
             report["summary"] = "Mit den aktuellen Daten und harten Regeln ist kein Zeitplan möglich."
             report["findings"] = self._infeasibility_findings()
             if not report["findings"]:
-                report["findings"].append("Keine einzelne Engstelle erkannt; Regelkombinationen wurden geprüft. "
-                                          "Personeneinsätze müssen pro Tag lückenlos liegen.")
+                finding = "Keine einzelne Engstelle erkannt; Regelkombinationen wurden geprüft."
+                if self.config.hard_no_teacher_gaps:
+                    finding += " Personeneinsätze müssen pro Tag lückenlos liegen."
+                report["findings"].append(finding)
                 vprint(report["findings"][0])
                 report["suggestions"] = self._probe_changes()
                 report["suggestions"].insert(0, "Nur das Zeitmodell wurde geprüft; Einstellungen bleiben unverändert. "
@@ -1555,7 +1558,7 @@ class ColloquiumScheduler:
             for r in range(R):
                 model.Add(sum(z[(s, r, c)] for c in slot_clusters[s]) <= 1)
 
-        if refine:
+        if refine and self.config.limit_room_block_length:
             clusters_by_slot_and_limit = defaultdict(set)
             for exam, slot in day_exams:
                 limit = self.config.max_per_day_by_teacher.get(exam.pruefer, self.config.default_max_per_day)
@@ -2090,6 +2093,8 @@ class ColloquiumScheduler:
                             yield candidate, assignment
 
     def _refinement_block_fits(self, block):
+        if not self.config.limit_room_block_length:
+            return True
         return all(len(block) <= self.config.max_per_day_by_teacher.get(exam.pruefer, self.config.default_max_per_day)
                    for _, exam in block)
 
